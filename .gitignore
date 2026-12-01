@@ -1,0 +1,24 @@
+# Environment variables
+.env
+.env.*
+
+# Allow example configuration
+!.env.example
+
+# Go build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# IDE
+.idea/
+.vscode/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
