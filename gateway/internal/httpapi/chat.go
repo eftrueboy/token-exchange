@@ -3,11 +3,12 @@ package httpapi
 import (
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"time"
+	"token-exchange/gateway/internal/auth"
 	"token-exchange/gateway/internal/lifecycle"
 	"token-exchange/gateway/internal/provider"
+	"token-exchange/gateway/internal/store"
 
 	"github.com/google/uuid"
 )
@@ -19,6 +20,13 @@ type chatRequest struct {
 func chatCompletions(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+
+		keyInfo, ok := r.Context().Value(auth.KeyInfoKey).(store.KeyInfo)
+		if !ok {
+			writeOpenAIError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid body")
@@ -39,9 +47,9 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		lc := lifecycle.Request{
 			RequestID:     uuid.NewString(),
 			AttemptID:     uuid.NewString(),
-			TenantID:      deps.Cfg.DemoTenantID,
-			UserID:        deps.Cfg.DemoUserID,
-			APIKeyID:      deps.Cfg.DemoAPIKeyID,
+			TenantID:      keyInfo.TenantID,
+			UserID:        keyInfo.UserID,
+			APIKeyID:      keyInfo.APIKeyID,
 			ModelAlias:    req.Model,
 			Provider:      alias.Provider,
 			UpstreamModel: alias.UpstreamModel,
@@ -49,8 +57,6 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		}
 
 		upstreamBody := replaceModel(body, alias.UpstreamModel)
-
-		log.Printf("upstreamBody after replace: %s", string(upstreamBody))
 
 		resp, err := deps.Provider.ChatCompletions(r.Context(), provider.ChatRequest{
 			UpstreamModel: alias.UpstreamModel,
@@ -60,14 +66,12 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		latency := int(time.Since(start).Milliseconds())
 
 		if err != nil {
-			_ = deps.Store.InsertRequestLog(r.Context(), lc, "error", 0,
-				latency, err.Error())
+			_ = deps.Store.InsertRequestLog(r.Context(), lc, "error", 0, latency, err.Error())
 			writeOpenAIError(w, http.StatusBadGateway, "upstream error: "+err.Error())
 			return
 		}
 
-		_ = deps.Store.InsertRequestLog(r.Context(), lc, "success", resp.HTTPStatus,
-			latency, "")
+		_ = deps.Store.InsertRequestLog(r.Context(), lc, "success", resp.HTTPStatus, latency, "")
 		_ = deps.Store.InsertUsageEvent(r.Context(), lc, resp.Body, "actual")
 
 		w.Header().Set("Content-Type", "application/json")

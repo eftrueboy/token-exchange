@@ -11,6 +11,12 @@ type Alias struct {
 	UpstreamModel string
 }
 
+type KeyInfo struct {
+	APIKeyID string
+	TenantID string
+	UserID   string
+}
+
 func (s *Store) LookupAlias(ctx context.Context, alias string) (Alias, error) {
 	var a Alias
 	err := s.pool.QueryRow(ctx,
@@ -59,4 +65,15 @@ func nullIfempty(s string) any {
 		return nil
 	}
 	return s
+}
+
+func (s *Store) GetAPIKeyInfo(ctx context.Context, keyHash string) (KeyInfo, error) {
+	var info KeyInfo
+	err := s.pool.QueryRow(ctx, `SELECT id, tenant_id, user_id FROM api_keys
+                              where key_hash = $1 and status = 'active'`, keyHash).Scan(
+		&info.APIKeyID, &info.TenantID, &info.UserID)
+	if err != nil {
+		return info, err
+	}
+	return info, nil
 }

@@ -4,11 +4,11 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"token-exchange/gateway/internal/config"
 	"token-exchange/gateway/internal/httpapi"
 	"token-exchange/gateway/internal/provider"
 	"token-exchange/gateway/internal/store"
 )
-import "token-exchange/gateway/internal/config"
 
 func main() {
 	cfg := config.Load()
