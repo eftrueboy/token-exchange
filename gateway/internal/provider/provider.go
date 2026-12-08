@@ -1,6 +1,9 @@
 package provider
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 type ChatRequest struct {
 	UpstreamModel string
@@ -15,4 +18,5 @@ type ChatResponse struct {
 type Provider interface {
 	Name() string
 	ChatCompletions(ctx context.Context, req ChatRequest) (*ChatResponse, error)
+	ChatCompletionsStream(ctx context.Context, req ChatRequest) (io.ReadCloser, error)
 }

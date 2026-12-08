@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,7 +15,8 @@ import (
 )
 
 type chatRequest struct {
-	Model string `json:"model"`
+	Model  string `json:"model"`
+	Stream bool   `json:"stream"`
 }
 
 func chatCompletions(deps Deps) http.HandlerFunc {
@@ -58,6 +60,10 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 
 		upstreamBody := replaceModel(body, alias.UpstreamModel)
 
+		if req.Stream {
+			handleStream(w, r, deps, lc, upstreamBody, start)
+			return
+		}
 		resp, err := deps.Provider.ChatCompletions(r.Context(), provider.ChatRequest{
 			UpstreamModel: alias.UpstreamModel,
 			Body:          upstreamBody,
@@ -99,4 +105,50 @@ func writeOpenAIError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{"message": msg, "type": "gateway_error"},
 	})
+}
+
+func handleStream(w http.ResponseWriter, r *http.Request, deps Deps, lc lifecycle.Request,
+	upstreamBody []byte, start time.Time) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	stream, err := deps.Provider.ChatCompletionsStream(r.Context(), provider.ChatRequest{
+		UpstreamModel: lc.UpstreamModel,
+		Body:          upstreamBody,
+	})
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "upstream error: "+err.Error())
+		return
+	}
+	defer stream.Close()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := stream.Read(buf)
+		if n > 0 {
+			_, writeErr := w.Write(buf[:n])
+			if writeErr != nil {
+				break
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	latency := int(time.Since(start).Milliseconds())
+	dbCtx := context.Background()
+
+	_ = deps.Store.InsertRequestLog(dbCtx, lc, "success", 200, latency, "")
+	_ = deps.Store.InsertUsageEvent(dbCtx, lc, []byte(`{}`), "unknown")
 }

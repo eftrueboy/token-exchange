@@ -54,3 +54,28 @@ func (p *TokenHub) ChatCompletions(ctx context.Context, req ChatRequest) (*ChatR
 	}
 	return &ChatResponse{Body: body, HTTPStatus: resp.StatusCode}, nil
 }
+
+func (p *TokenHub) ChatCompletionsStream(ctx context.Context, req ChatRequest) (
+	io.ReadCloser, error) {
+	url := p.baseUrl + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url,
+		bytes.NewReader(req.Body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+	httpReq.Header.Set("User-Agent", "curl/8.0")
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("upstream status %d: %s", resp.StatusCode, string(body))
+	}
+	return resp.Body, nil
+}
