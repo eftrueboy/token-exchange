@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 	"token-exchange/gateway/internal/auth"
 	"token-exchange/gateway/internal/lifecycle"
@@ -61,6 +63,8 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		upstreamBody := replaceModel(body, alias.UpstreamModel)
 
 		if req.Stream {
+			// 自动注入参数，向上游索要 usage 并截获
+			upstreamBody = injectStreamUsageOptions(upstreamBody)
 			handleStream(w, r, deps, lc, upstreamBody, start)
 			return
 		}
@@ -78,7 +82,11 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		}
 
 		_ = deps.Store.InsertRequestLog(r.Context(), lc, "success", resp.HTTPStatus, latency, "")
-		_ = deps.Store.InsertUsageEvent(r.Context(), lc, resp.Body, "actual")
+		var parsed struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		_ = json.Unmarshal(resp.Body, &parsed)
+		_ = deps.Store.InsertUsageEvent(r.Context(), lc, parsed.Usage)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.HTTPStatus)
@@ -92,6 +100,20 @@ func replaceModel(body []byte, upstream string) []byte {
 		return body
 	}
 	m["model"] = upstream
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+func injectStreamUsageOptions(body []byte) []byte {
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return body
+	}
+	// 强制要求上游在流结束时附带usage
+	m["stream_options"] = map[string]any{"include_usage": true}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return body
@@ -131,24 +153,49 @@ func handleStream(w http.ResponseWriter, r *http.Request, deps Deps, lc lifecycl
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	buf := make([]byte, 4096)
+	var usageJSON []byte
+	// 用 bufio 按行读取 SSE 流
+	reader := bufio.NewReader(stream)
 	for {
-		n, err := stream.Read(buf)
-		if n > 0 {
-			_, writeErr := w.Write(buf[:n])
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			// 1.原样转发给客户端
+			_, writeErr := w.Write([]byte(line))
 			if writeErr != nil {
 				break
 			}
 			flusher.Flush()
+
+			// 2. 截获 usage 数据（形如 "data: {...}"）
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "data:") {
+				jsonData := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if !strings.HasPrefix(jsonData, "{") {
+					continue
+				}
+				var parsed struct {
+					Usage json.RawMessage `json:"usage"`
+				}
+				// 尝试解析这块 JSON
+				if err := json.Unmarshal([]byte(jsonData), &parsed); err == nil && len(parsed.Usage) > 0 &&
+					string(parsed.Usage) != "null" {
+					usageJSON = parsed.Usage
+				}
+			}
 		}
 		if err != nil {
-			break
+			break //流结束或网络错误
 		}
 	}
 
 	latency := int(time.Since(start).Milliseconds())
 	dbCtx := context.Background()
 
-	_ = deps.Store.InsertRequestLog(dbCtx, lc, "success", 200, latency, "")
-	_ = deps.Store.InsertUsageEvent(dbCtx, lc, []byte(`{}`), "unknown")
+	_ = deps.Store.InsertRequestLog(dbCtx, lc, "success", http.StatusOK, latency, "")
+
+	// 3. 写入真正的 Usage Event
+	if usageJSON == nil {
+		usageJSON = []byte(`{}`)
+	}
+	_ = deps.Store.InsertUsageEvent(dbCtx, lc, usageJSON)
 }

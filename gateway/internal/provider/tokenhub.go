@@ -21,7 +21,13 @@ func NewTokenHub(baseURL, apiKey string) *TokenHub {
 	return &TokenHub{
 		baseUrl: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
-		client:  &http.Client{Timeout: 90 * time.Second},
+		client: &http.Client{
+			// 流式请求不能用 Timeout, 因为不知道客户端要持续多久。
+			// 这里只限制: 如果 30 秒内上游连 Response Header 都没返回，才算超时。
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 30 * time.Second,
+			},
+		},
 	}
 }
 
