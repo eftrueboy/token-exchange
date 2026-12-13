@@ -10,6 +10,7 @@ import (
 	"time"
 	"token-exchange/gateway/internal/auth"
 	"token-exchange/gateway/internal/lifecycle"
+	"token-exchange/gateway/internal/observability"
 	"token-exchange/gateway/internal/provider"
 	"token-exchange/gateway/internal/store"
 
@@ -76,10 +77,19 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		latency := int(time.Since(start).Milliseconds())
 
 		if err != nil {
+			// 记录失败埋点
+			observability.RequestsTotal.WithLabelValues(lc.ModelAlias, lc.Provider, "error").Inc()
+			observability.RequestDuration.WithLabelValues(lc.ModelAlias, lc.Provider).Observe(
+				time.Since(start).Seconds())
 			_ = deps.Store.InsertRequestLog(r.Context(), lc, "error", 0, latency, err.Error())
 			writeOpenAIError(w, http.StatusBadGateway, "upstream error: "+err.Error())
 			return
 		}
+
+		// 记录成功埋点
+		observability.RequestsTotal.WithLabelValues(lc.ModelAlias, lc.Provider, "success").Inc()
+		observability.RequestDuration.WithLabelValues(lc.ModelAlias, lc.Provider).Observe(
+			time.Since(start).Seconds())
 
 		_ = deps.Store.InsertRequestLog(r.Context(), lc, "success", resp.HTTPStatus, latency, "")
 		var parsed struct {
@@ -87,6 +97,15 @@ func chatCompletions(deps Deps) http.HandlerFunc {
 		}
 		_ = json.Unmarshal(resp.Body, &parsed)
 		_ = deps.Store.InsertUsageEvent(r.Context(), lc, parsed.Usage)
+
+		// Token 埋点（成功才记）
+		var u struct {
+			PromptTokens     float64 `json:"prompt_tokens"`
+			CompletionTokens float64 `json:"completion_tokens"`
+		}
+		json.Unmarshal(parsed.Usage, &u)
+		observability.TokensTotal.WithLabelValues(lc.ModelAlias, "prompt").Add(u.PromptTokens)
+		observability.TokensTotal.WithLabelValues(lc.ModelAlias, "completion").Add(u.CompletionTokens)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.HTTPStatus)
@@ -142,6 +161,9 @@ func handleStream(w http.ResponseWriter, r *http.Request, deps Deps, lc lifecycl
 		Body:          upstreamBody,
 	})
 	if err != nil {
+		observability.RequestsTotal.WithLabelValues(lc.ModelAlias, lc.Provider, "error").Inc()
+		observability.RequestDuration.WithLabelValues(lc.ModelAlias, lc.Provider).Observe(
+			time.Since(start).Seconds())
 		writeOpenAIError(w, http.StatusBadGateway, "upstream error: "+err.Error())
 		return
 	}
@@ -193,9 +215,23 @@ func handleStream(w http.ResponseWriter, r *http.Request, deps Deps, lc lifecycl
 
 	_ = deps.Store.InsertRequestLog(dbCtx, lc, "success", http.StatusOK, latency, "")
 
+	observability.RequestsTotal.WithLabelValues(lc.ModelAlias, lc.Provider, "success").Inc()
+	observability.RequestDuration.WithLabelValues(lc.ModelAlias, lc.Provider).Observe(time.Since(start).Seconds())
+
+	if usageJSON != nil {
+		var u struct {
+			PromptTokens     float64 `json:"prompt_tokens"`
+			CompletionTokens float64 `json:"completion_tokens"`
+		}
+		json.Unmarshal(usageJSON, &u)
+		observability.TokensTotal.WithLabelValues(lc.ModelAlias, "prompt").Add(u.PromptTokens)
+		observability.TokensTotal.WithLabelValues(lc.ModelAlias, "completion").Add(u.CompletionTokens)
+	}
+
 	// 3. 写入真正的 Usage Event
 	if usageJSON == nil {
 		usageJSON = []byte(`{}`)
 	}
 	_ = deps.Store.InsertUsageEvent(dbCtx, lc, usageJSON)
+
 }

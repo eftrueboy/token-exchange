@@ -11,6 +11,7 @@ type Config struct {
 	DemoTenantID     string
 	DemoUserID       string
 	DemoAPIKeyID     string
+	AdminToken       string
 }
 
 func Load() Config {
@@ -23,6 +24,7 @@ func Load() Config {
 		DemoTenantID:     getenv("DEMO_TENANT_ID", "tenant_demo"),
 		DemoUserID:       getenv("DEMO_USER_ID", "user_demo"),
 		DemoAPIKeyID:     getenv("DEMO_API_KEY_ID", "key_demo"),
+		AdminToken:       getenv("ADMIN_TOKEN", "change-me"),
 	}
 }
 

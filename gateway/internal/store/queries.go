@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"time"
 	"token-exchange/gateway/internal/lifecycle"
 )
 
@@ -14,6 +15,35 @@ type KeyInfo struct {
 	APIKeyID string
 	TenantID string
 	UserID   string
+}
+
+type RequestLogView struct {
+	RequestID  string    `json:"request_id"`
+	ModelAlias string    `json:"model_alias"`
+	Provider   string    `json:"provider"`
+	Status     string    `json:"status"`
+	LatencyMs  int       `json:"latency_ms"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+func (s *Store) ListRecentRequests(ctx context.Context, limit int) ([]RequestLogView, error) {
+	rows, err := s.pool.Query(ctx, `select request_id, model_alias, provider, status,
+							latency_ms, created_at from request_logs order by created_at desc limit $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []RequestLogView
+	for rows.Next() {
+		var v RequestLogView
+		if err := rows.Scan(&v.RequestID, &v.ModelAlias, &v.Provider, &v.Status, &v.LatencyMs,
+			&v.CreatedAt); err != nil {
+			return nil, err
+		}
+		results = append(results, v)
+	}
+	return results, nil
 }
 
 func (s *Store) LookupAlias(ctx context.Context, alias string) (Alias, error) {
