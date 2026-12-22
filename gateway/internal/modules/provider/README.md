@@ -1,0 +1,168 @@
+# provider 模块
+
+**状态：** 已实现、自测通过；`OpenAICompatible` 泛化提供方及 `TokenHub` 兼容别名已就绪，TokenHub 已通过 `Registry` 装配进 `main` / `inference`。
+**风险等级：** R1（只读上游调用泛化与内存注册表；无数据库、无新表、无新迁移、无新错误哨兵、无超时参数或 SSE 抽象）。
+**范围依据：** `docs/engineering/ENGINEERING_RULES.md` 第二十一章；`gateway/internal/contracts/provider/README.md`。
+**代码位置：** `gateway/internal/modules/provider/`。
+
+## 1. 职责
+
+本模块是 OpenAI Compatible 上游 Chat Completions 调用的提供方，负责：
+
+- 以 `OpenAICompatible` 实现 `contractprovider.Provider`（`Name` / `ChatCompletions` / `ChatCompletionsStream`），支持自定义 Provider 名称。
+- 以类型别名 `TokenHub = OpenAICompatible` 与 `NewTokenHub(baseURL, apiKey string) *TokenHub` 保持旧 `gateway/internal/provider.TokenHub` 的全部 HTTP 请求与响应语义及调用签名。
+- 通过类型别名 `ChatRequest`、`ChatResponse`、`Provider` 暴露公共契约类型。
+- 提供并发安全的具名 Provider 注册表 `Registry`，实现 `contractinference.ProviderResolver`，供后续多 Provider 路由按名称解析。
+
+不负责：模型别名解析、鉴权、限流、重试、错误分类、HTTP 错误映射（仍由调用方按现状将流式调用错误映射为 502）、数据库迁移、集成装配、Provider 选择策略。
+
+## 2. 公开接口与依赖
+
+| 名称 | 说明 |
+|---|---|
+| `Provider` | `contractprovider.Provider` 别名，含 `Name` / `ChatCompletions` / `ChatCompletionsStream` |
+| `ChatRequest` | `contractprovider.ChatRequest` 别名，字段 `UpstreamModel`、`Body`，无 JSON tag |
+| `ChatResponse` | `contractprovider.ChatResponse` 别名，字段 `Body`、`HTTPStatus`，无 JSON tag |
+| `OpenAICompatible` | 泛化具体提供方，字段 `name`、`baseURL`、`apiKey`、`client`；`*OpenAICompatible` 满足 `contractprovider.Provider` |
+| `NewOpenAICompatible(name, baseURL, apiKey string) (*OpenAICompatible, error)` | 构造泛化提供方；`name` 去除首尾空白，`baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空即返回普通 error 与 `nil`；再用 `net/url` 解析，仅允许 `http`/`https` scheme 且 `Host` 非空，否则返回普通 error 与 `nil` |
+| `TokenHub` | `OpenAICompatible` 的类型别名，固定名称 `"tokenhub"` |
+| `NewTokenHub(baseURL, apiKey string) *TokenHub` | 兼容构造函数，签名与旧实现一致，内部以固定名称 `"tokenhub"` 调用同一实现 |
+| `Registry` | 并发安全的具名 Provider 注册表，`*Registry` 满足 `contractinference.ProviderResolver` |
+| `NewRegistry()` | 构造空 `Registry`，返回 `*Registry` |
+| `Register(name string, p contractprovider.Provider) error` | 注册具名 Provider；空 name、nil provider 或重复 name 返回明确错误，不覆盖已有实例 |
+| `Resolve(name string) (contractprovider.Provider, bool)` | 按名称解析 Provider；未注册返回 `(nil, false)` |
+| `Names() []string` | 返回当前已注册名称的升序快照，修改返回值不影响注册表 |
+
+依赖方向：`modules/provider → contracts/provider`、`contracts/inference`（只读）以及 Go 标准库。模块不依赖 `store`、`httpapi`、`main` 或其他业务模块，不形成循环依赖。无第三方依赖、无数据库依赖。
+
+## 3. 行为保持说明
+
+| 项目 | 行为 |
+|---|---|
+| `Name()` | `OpenAICompatible` 返回构造时传入并去除首尾空白的 `name`；`TokenHub` 固定返回 `"tokenhub"` |
+| 构造 | `NewOpenAICompatible` 对 `name` 去首尾空白，对 `baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空则返回普通 error（`provider name must not be empty` / `provider base URL must not be empty`）与 `nil`；随后用 `net/url.Parse` 校验，仅允许 `http`/`https`（大小写不敏感）且 `Host` 非空，否则返回普通 error（`provider base URL is invalid: ...` / `provider base URL must be an http or https URL with a host`）与 `nil`；`NewTokenHub` 保持无 error 返回值与不校验 `baseURL` 的旧行为；`baseURL` 去掉尾部 `/`；`http.Client` 无整体 `Timeout`，`Transport` 仅设置 `ResponseHeaderTimeout: 30 * time.Second` |
+| 请求地址 | `POST <baseURL>/chat/completions`，请求体为 `bytes.NewReader(req.Body)` 原样发送；`UpstreamModel` 仅作元数据，不重写 Body |
+| 公共请求头 | `Authorization: Bearer <apiKey>`、`User-Agent: curl/8.0`、`Content-Type: application/json` |
+| 流式请求头 | 在上述请求头基础上增加 `Accept: text/event-stream` |
+| 非流式日志 | 保留 `log.Printf("upstream url=%s body=%s", url, string(req.Body))`；流式调用无此日志 |
+| 非流式 `< 400` | 读取完整响应体（defer 关闭），返回 `ChatResponse{Body: 原始字节, HTTPStatus: 状态码}` |
+| 非流式 `>= 400` | 读取完整响应体后关闭，返回普通 error：`upstream status <code>: <body>` |
+| 流式 `< 400` | 直接返回 `resp.Body`（原始 `io.ReadCloser`），由调用方关闭并逐行读取 SSE |
+| 流式 `>= 400` | 读取并关闭响应体后返回普通 error：`upstream status <code>: <body>` |
+| 传输/上下文错误 | `http.Client.Do` 或 `io.ReadAll` 的错误原样返回，不包装、不分类 |
+
+不新增错误哨兵、超时参数或 SSE 抽象；不修改请求体与响应体的原始字节语义；不改变 HTTP Schema、数据库结构与上游请求行为。
+
+## 4. Registry（并发安全注册表）
+
+`registry.go` 提供 `Registry`，用于按名称管理 `contractprovider.Provider` 实例；本次泛化未修改 `Registry` 本身，也未改变 `TokenHub` 的既有行为：
+
+- `NewRegistry()` 返回空注册表；零值 `Registry` 也可直接 `Register` / `Resolve` / `Names`。
+- 内部使用 `sync.RWMutex` 保护 map：`Register` 持写锁，`Resolve` 与 `Names` 持读锁，支持并发读写。
+- `Register` 拒绝空 name、nil provider 与重复 name，分别返回带描述的普通 error（`provider name must not be empty`、`provider "<name>" must not be nil`、`provider "<name>" already registered`）；失败时不修改已有状态，重复 name 绝不覆盖已有实例。
+- `Resolve` 实现 `contractinference.ProviderResolver`，未注册时返回 `(nil, false)`。
+- `Names` 返回按字典序升序排列的名称快照；调用方修改切片不影响注册表。
+- 不新增导出错误哨兵、全局注册表、删除/替换接口或路由选择逻辑；装配由 `main` 完成，见第 5 节。
+
+示例：
+
+```go
+reg := provider.NewRegistry()
+_ = reg.Register("tokenhub", provider.NewTokenHub(cfg.ProviderABaseURL, cfg.ProviderAAPIKey))
+// 自定义名称的 OpenAI Compatible 提供方：
+partner, err := provider.NewOpenAICompatible("partner-a", partnerBaseURL, partnerAPIKey)
+if err == nil {
+    _ = reg.Register(partner.Name(), partner)
+}
+p, ok := reg.Resolve("tokenhub") // 可作为 contractinference.ProviderResolver 使用
+```
+
+编译期断言见 `registry_test.go` 与 `contract_test.go`。
+
+## 5. 装配状态
+
+集成入口 `gateway/cmd/gateway/main.go` 已由静态单 Provider 解析器切换为 `provider.Registry` 装配：
+
+```go
+import provider "token-exchange/gateway/internal/modules/provider"
+
+registry, err := newProviderRegistry(cfg.ProviderABaseURL, cfg.ProviderAAPIKey)
+if err != nil {
+    log.Fatalf("provider registry: %v", err)
+}
+var resolver contractinference.ProviderResolver = registry
+inferenceSvc := inference.NewService(routingSvc, resolver, factsSvc, observer)
+```
+
+- `newProviderRegistry` 构造 `provider.NewRegistry()`，以 `TokenHub.Name()`（`"tokenhub"`）为键注册 `provider.NewTokenHub(cfg.ProviderABaseURL, cfg.ProviderAAPIKey)`。
+- 注册失败（空名、nil、重复名）返回明确错误，`main` 通过 `log.Fatalf` 显式终止启动，不静默继续。
+- `*Registry` 作为 `contractinference.ProviderResolver` 注入 `inference.NewService`；`modules/inference` 按 `model_aliases.provider` 名称解析 Provider，未注册名称返回 `(nil, false)`。
+- `httpapi.Deps.InferenceService` 仍为 `contractinference.Service`，HTTP 层装配与行为不变；编译期接口断言见 `main.go`、`registry_test.go` 与 `contract_test.go`。
+
+## 6. 旧代码移除状态
+
+以下旧文件已从主工作区移除：
+
+- `gateway/internal/provider/provider.go`
+- `gateway/internal/provider/tokenhub.go`
+- `gateway/internal/provider/tokenhub_test.go`
+
+仓库内无旧包引用；`gateway/internal/contracts/provider` 由契约窗口唯一维护。
+
+## 7. 公共契约采纳状态
+
+`gateway/internal/contracts/provider/` 与 `gateway/internal/contracts/inference/` 只读依赖并正式实现：
+
+- `ChatRequest`、`ChatResponse`、`Provider` 均为契约类型别名；`NewOpenAICompatible` 返回 `*OpenAICompatible`，`NewTokenHub` 返回 `*TokenHub`（`OpenAICompatible` 别名），两者均满足 `contractprovider.Provider`。
+- `*Registry` 满足 `contractinference.ProviderResolver`（`Resolve(name string) (provider.Provider, bool)`），与 `MockProviderResolver` 可替换。
+- 已核对 `contracts/provider/README.md` 第 5 节五条提供方要求：标识（TokenHub 为 `"tokenhub"`，OpenAICompatible 为构造时传入的名称）、非流式请求头与响应头超时、流式 `Accept` 头与 `< 400` 返回原始 Body、`>= 400` 读取并关闭 Body 后返回普通 error、无新增哨兵/超时/SSE 抽象，并补跑了提供方契约测试。
+- 未发现契约缺陷，无需提交契约变更申请。
+
+## 8. 测试与验证
+
+模块内测试文件：
+
+- `tokenhub_test.go`（httptest + 自定义 `RoundTripper` 单元测试，15 个测试）：原有 9 个 `TokenHub` 测试全部保留；新增 `NewOpenAICompatible` 自定义名称与客户端配置（含 `baseURL` 首尾空白与尾部斜杠清理、大写 scheme）、`NewOpenAICompatible` 无效配置（空/空白 name、空/纯空白/全斜杠/空白加斜杠 baseURL，含 7 个子测试）、`NewOpenAICompatible` 非法 URL（`http://`、`https://`、`http://///`、`not-a-url`、纯路径、`ftp://`、格式错误、非法端口，含 8 个子测试）、自定义名称 HTTP/SSE 请求头/状态码/日志（非流式记录、流式不记录）、自定义名称上游 `>= 400` 普通 error 与 Body 关闭、`TokenHub` 与 `OpenAICompatible` 别名兼容（含 `NewTokenHub` 不校验 URL 的兼容断言）。
+- `contract_test.go`（真实提供方契约测试，4 个测试）：原有 3 个 `TokenHub` 契约测试全部保留；新增自定义名称 `OpenAICompatible` 经 `contractprovider.Provider` 与 `Registry` / `ProviderResolver` 的非流式与流式契约测试，并补充编译期 `NewOpenAICompatible` 与别名断言。
+- `registry_test.go`（注册表单元与并发测试，8 个测试，未修改）：编译期 `ProviderResolver` 断言、空注册表、空 name/nil/重复注册拒绝且不覆盖、Names 升序与快照隔离、经 `contractinference.ProviderResolver` 调用真实 `TokenHub`、零值可用、32 写 × 16 读并发注册/解析/快照、32 协程竞争同一 name 仅一次成功。
+
+模块窗口执行：
+
+```sh
+gofmt -l gateway/internal/modules/provider
+go -C gateway test -v ./internal/modules/provider/...
+go -C gateway test -race ./internal/modules/provider/...
+CGO_ENABLED=1 go -C gateway test -race ./internal/modules/provider/...
+go -C gateway test ./...
+go -C gateway vet ./...
+```
+
+结果：
+
+- `gofmt -l`：无输出（已格式化）。
+- `go -C gateway test -v ./internal/modules/provider/...`：PASS，27 个顶层测试全部通过（原有 20 个 + 新增 7 个），无失败或跳过。
+- `go -C gateway test ./...`：PASS，退出码 0，所有包测试通过。
+- `go -C gateway vet ./...`：PASS，退出码 0。
+- `-race` 测试未执行：`go -C gateway test -race` 报 `-race requires cgo`，开启 `CGO_ENABLED=1` 后报 `cgo: C compiler "gcc" not found`；环境缺少 C 编译器，并发安全性由 `sync.RWMutex` 与并发测试覆盖，但未获得竞态检测器验证。
+
+集成窗口补充（`gateway/cmd/gateway/main_test.go`，3 个装配测试：tokenhub 可解析并确认 `*TokenHub` 实例、未知名称不可解析、重复注册返回 `already registered` 且不覆盖原实例）：
+
+```sh
+gofmt -l gateway/cmd/gateway
+go -C gateway test -v ./cmd/gateway/...
+go -C gateway test ./...
+go -C gateway vet ./...
+```
+
+结果：`gofmt -l` 无输出；装配测试 3/3 PASS；`go -C gateway test ./...` PASS（退出码 0）；`go -C gateway vet ./...` PASS（退出码 0）。
+
+## 9. 已知限制
+
+- 沿用旧实现：无缓存、重试、降级、健康检查或多 Provider 选择；当前仍为单 Provider 原型。
+- `Registry` 已接入 `main` / `inference`，但当前仅注册 `tokenhub` 一个 Provider，仍为单 Provider 原型，尚无多 Provider 选择或动态注册逻辑。
+- `Registry` 仅接受非 nil 接口值，未对类型化 nil 指针（如 `(*TokenHub)(nil)`）做反射检查；无注销/替换接口，重复 name 只能通过新建 `Registry` 重新装配。
+- `NewTokenHub` 为保持原签名与行为，不校验 `baseURL` 是否为空或合法；需要配置校验的装配应使用 `NewOpenAICompatible`。`NewOpenAICompatible` 校验 `name` 与 `baseURL` 清理后非空，并要求 `baseURL` 为 `http`/`https` 且 `Host` 非空，但不做网络可达性或主机名语法的额外校验。
+- `TokenHub` 与 `OpenAICompatible` 不支持零值使用：必须通过 `NewTokenHub` 或 `NewOpenAICompatible` 构造，零值的 `client` 为 `nil`、`baseURL` 为空，调用方法会失败或 panic；`Registry` 零值仍可直接 `Register` / `Resolve` / `Names`。
+- 非流式请求保留 `log.Printf` 记录上游 URL 与请求体（与旧实现一致，含原本的敏感信息暴露面）。
+- `ResponseHeaderTimeout` 为硬编码 30 秒，不可配置；未通过 30 秒真实等待测试验证，而以客户端配置断言覆盖。
+- 本环境无 `gcc`，竞态检测器无法运行；并发行为仅由并发单元测试验证。

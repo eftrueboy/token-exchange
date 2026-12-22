@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: tokenx
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: token_exchange
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tokenx -d token_exchange"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgres://tokenx:postgres@127.0.0.1:5432/token_exchange?sslmode=disable
+      TEST_REDIS_ADDR: 127.0.0.1:6379
+      TEST_REDIS_PASSWORD: ""
+      CGO_ENABLED: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Check Go module tidiness
+        working-directory: gateway
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Apply database migrations
+        run: |
+          for migration in migrations/[0-9][0-9][0-9]_*.sql; do
+            echo "Applying ${migration}"
+            PGPASSWORD=postgres psql -h 127.0.0.1 -U tokenx -d token_exchange -v ON_ERROR_STOP=1 -f "${migration}"
+          done
+
+      - name: Go tests
+        working-directory: gateway
+        run: go test -count=1 ./...
+
+      - name: Go vet
+        working-directory: gateway
+        run: go vet ./...
+
+      - name: Go build
+        working-directory: gateway
+        run: go build ./...
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Frontend lint
+        working-directory: web
+        run: npm run lint
+
+      - name: Frontend build
+        working-directory: web
+        run: npm run build
+
+      - name: Check diff formatting
+        run: git diff --check HEAD^ HEAD

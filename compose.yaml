@@ -4,16 +4,32 @@ services:
     build:
       context: ./gateway
     ports:
-      - "127.0.0.1:8080:8080"
+      - "0.0.0.0:18090:8080"
     env_file: .env
     environment:
       GATEWAY_PORT: "8080"
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     restart: unless-stopped
+  migrate:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: tokenx
+      POSTGRES_DB: token_exchange
+      PGHOST: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - ./migrations:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/migrations/run.sh"]
+    restart: "no"
   postgres:
     image: postgres:17-alpine
     container_name: token-exchange-postgres

@@ -30,4 +30,26 @@ var (
 		},
 		[]string{"model_alias", "type"},
 	)
+
+	// FactPersistenceFailures counts failed fact finalizations. The phase label
+	// distinguishes non-stream and stream paths; a failure is only logged and
+	// measured, never retried and never allowed to fail-stop the gateway.
+	FactPersistenceFailures = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "gateway_fact_persistence_failures_total",
+			Help: "Total number of request/usage fact finalization failures.",
+		},
+		[]string{"model_alias", "provider", "phase"},
+	)
+
+	// RateLimitChecksTotal counts rate-limit admission checks by outcome.
+	// result is one of allowed, limited or error (error is fail-open).
+	// Subject identifiers are never used as labels.
+	RateLimitChecksTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "gateway_rate_limit_checks_total",
+			Help: "Total number of rate limit checks, partitioned by result (allowed/limited/error).",
+		},
+		[]string{"result"},
+	)
 )

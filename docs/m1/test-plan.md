@@ -1,0 +1,312 @@
+# M1 测试计划与证据记录
+
+**状态：** 计划与已执行证据记录
+**本轮执行情况：** Go 单元测试、静态检查和构建通过；Admin API 与事实链路的真实 PostgreSQL 集成测试已在本地执行通过。生产迁移演练、竞态检测、前端和浏览器测试仍未执行
+
+## 1. 当前测试现状
+
+- 已有 `gateway/internal/httpapi/`、`gateway/internal/modules/` 与 `gateway/internal/contracts/` 下的单元、契约和 HTTP 测试；auth/routing/facts/adminapi 已有真实 PostgreSQL 集成测试。
+- 未发现前端 test/spec 文件。
+- `web/package.json` 没有 `test` 或 `test:e2e` 脚本。
+- 仓库未发现 CI 配置。
+- Compose 已包含迁移服务和版本记录，但没有自动化迁移验证。
+
+当前已有基线单元测试和用户 WSL 迁移反馈，但关键业务路径仍缺自动化证据，不能把静态审查或局部测试记录为 M1 验收通过。
+
+## 2. 测试分层
+
+| 层级 | 目的 | 主要范围 |
+|---|---|---|
+| 单元测试 | 验证纯逻辑和边界 | JSON 改写、SSE 解析、Usage 提取、状态迁移、错误分类 |
+| HTTP 测试 | 验证 Handler 和中间件 | 鉴权、参数、状态码、响应头、Admin 契约 |
+| Provider 测试 | 验证上游交互 | 超时、429、5xx、连接中断、响应体限制 |
+| PostgreSQL 集成测试 | 验证真实存储行为 | 迁移、约束、事务、幂等、并发完成 |
+| 故障测试 | 验证异常路径 | 取消、断开、数据库故障、进程退出 |
+| 前端测试 | 验证关键交互 | 登录、401、SSE 分块、中止、错误态、竞态 |
+| 端到端测试 | 验证完整链路 | 登录、Playground、请求记录、Usage、Dashboard |
+| 性能测试 | 获得可引用数据 | 并发、吞吐、延迟、内存、连接使用 |
+
+## 3. P0 正确性测试
+
+### 3.1 流式与取消
+
+- 首个 SSE 数据块及时到达客户端。
+- `[DONE]` 正确转发。
+- 多行 `data:` 正确解析。
+- 最后事件无末尾换行时不丢失。
+- 首包前取消会关闭上游请求。
+- 首包后取消不会被记录为成功。
+- Usage 前取消与 Usage 后取消分别记录。
+- 上游中途断开不会记录为成功。
+- 写客户端失败不会记录为成功。
+
+### 3.2 请求与用量事实
+
+- 非流式成功产生一条请求记录和对应 Usage。
+- 非流式失败产生失败记录，不产生虚假成功 Usage。
+- 流式首包失败产生请求记录。
+- 请求记录和 Usage 要么同时提交，要么按明确策略补偿。
+- 重复执行不产生重复事件。
+- 数据库写失败不会被静默忽略。
+- 原始异常 Usage 不导致 Admin 聚合崩溃。
+
+### 3.3 状态机
+
+- 成功、失败、取消和 abandoned 可区分。
+- 终态不被重复完成或迟到事件覆盖。
+- 取消与成功竞争时结果符合确认后的状态机。
+- 一个请求的多个 attempt 可分别查询。
+- 请求状态与 Usage 状态互不混淆。
+
+## 4. P1 功能测试
+
+- 有效、无效、缺失和禁用 API Key。
+- 鉴权数据库故障与无效 Key 的响应不同。
+- 别名不存在与数据库故障的响应不同。
+- 至少两个 Provider 可通过统一 API 访问。
+- 别名实际选择正确 Provider。
+- 默认渠道、禁用渠道和优先级符合确认后的规则。
+- RPM 限流返回标准 429。
+- 非流式总超时和流式空闲超时生效。
+- 重试次数受限，流式输出后不切换 Provider。
+- 健康检查反映真实依赖状态。
+- 优雅退出停止接收新请求并等待或终止进行中的请求。
+
+## 5. 数据库测试
+
+必须使用真实 PostgreSQL 验证：
+
+- `001`、`002`、`003` 在空数据库按顺序执行。
+- 重复执行迁移的行为符合设计。
+- 主键、唯一键、外键和 CHECK 实际建立。
+- 重复事件写入被数据库拒绝或按设计去重。
+- 事务回滚不留下半条请求或半条用量事实。
+- 并发请求不会产生重复 attempt 或非法终态。
+- 历史数据迁移前后完整性可核验。
+
+不得只依赖代码或 Mock 证明数据库约束存在。
+
+## 6. 前端测试
+
+- 登录区分 401、5xx、网络错误和非 JSON 200。
+- Token 失效后统一退出。
+- 多标签登录状态行为符合设计。
+- Playground 非流式成功、空响应和错误响应。
+- SSE 分块、多行 data、末尾无换行和 Usage 块。
+- 中止不会复用上一次流式内容。
+- 失败轮次不会重复进入下一次上下文。
+- Dashboard 首次失败不显示为真实零数据。
+- 快速切换时间范围或 limit 时旧响应不覆盖新结果。
+- 模型价格多版本具有唯一 key 和明确生效时间。
+
+## 7. 端到端验收场景
+
+1. 空数据库启动并完成迁移。
+2. 使用有效 API Key 完成非流式调用。
+3. 使用有效 API Key 完成流式调用。
+4. 客户端取消流式调用。
+5. 模拟上游超时、429、500 和断开。
+6. 切换至少两个 Provider。
+7. 触发 RPM 限流。
+8. 在 Admin 后台核对请求、Usage、趋势和模型信息。
+9. 重启服务并核验事实不丢失、不重复。
+10. 按演示脚本从零执行完整流程。
+
+## 8. 质量门禁
+
+计划中的最低门禁：
+
+- Go 编译和静态检查。
+- 后端单元测试。
+- PostgreSQL 集成测试。
+- R2 相关并发和故障测试。
+- 前端类型检查、lint 和构建。
+- 前端关键交互测试。
+- Git Diff 审查。
+- R2 独立交叉审核。
+
+具体 CI 命令需在测试体系建立后确认，当前不得虚构已存在的脚本。
+
+## 9. 测试报告模板
+
+每次测试报告必须包含：
+
+```text
+任务与风险等级：
+提交与工作区状态：
+测试环境与版本：
+实际命令：
+退出码：
+通过用例：
+失败用例：
+跳过用例及原因：
+未执行用例及原因：
+数据库约束验证：
+已知局限：
+结论：
+```
+
+## 10. 本次证据记录
+
+| 检查 | 结果 |
+|---|---|
+| 静态代码审查 | 已完成，见 `acceptance.md` |
+| Go 基线单元测试 | `go -C gateway test ./...`，退出码 0；`httpapi` 和 `provider` 包通过，共 10 个测试 |
+| Go 静态检查 | `go -C gateway vet ./...`，退出码 0 |
+| Go 竞态测试 | 未执行：`CGO_ENABLED=0`，且环境无 gcc，无法启用 race detector |
+| 迁移脚本语法 | `sh -n migrations/run.sh`，退出码 0 |
+| 迁移执行器模拟测试 | 最终通过：首次执行、重复执行、校验和不匹配、psql 失败传播；psql 为 Mock，不代表真实 SQL 验证 |
+| 模拟测试过程 | 测试工具先后遇到 Windows Python 别名、Mock 校验和固定值、MSYS 路径转换问题；修正测试工具后通过。另修复了执行器未映射 `PGUSER`/`PGDATABASE` 的实际问题并复验 |
+| Compose YAML 解析 | 未执行成功：环境无 PyYAML，且无 Docker，无法使用 `docker compose config` |
+| Docker 镜像构建 | 用户 WSL 执行成功：Gateway 镜像构建完成，CA 证书步骤成功 |
+| 首次 Compose 启动 | 用户 WSL 执行失败：迁移容器访问私有 Unix Socket，`exit 2`；Gateway 被正确阻止启动 |
+| Socket 连接修复 | 用户 WSL 复验通过：TCP 迁移启动、重复执行跳过和 Gateway 健康检查均符合预期 |
+| PostgreSQL 集成测试 | 基础迁移已有 WSL 人工证据；自动化集成、失败回滚和校验和冲突测试仍未执行 |
+| 前端安装 | 未执行 |
+| 前端构建 | 未执行 |
+| 前端 lint | 未执行 |
+| 浏览器端到端测试 | 未执行 |
+| 性能测试 | 未执行 |
+
+## 11. 第一阶段非流式事实链路证据（2026-12-22）
+
+- `go -C gateway test -v ./internal/modules/facts`：退出码 0；Usage 归一化与 5 个 PostgreSQL 测试已在本地 PostgreSQL 执行通过。
+- `go -C gateway test ./...`：退出码 0。
+- `go -C gateway vet ./...`：退出码 0。
+- 独立静态审核：三轮；前两轮阻塞已修复，第三轮未发现新的代码层面阻塞项。
+- 真实 PostgreSQL 约束、事务回滚、并发和溢出测试：已在本地 PostgreSQL 执行通过；生产迁移执行器与维护窗口演练仍未执行。
+- 故障注入：Usage 写入失败并验证回滚的数据库用例已执行通过；进程级故障注入未执行。
+- 结论：代码、契约与集成已完成，真实 PostgreSQL 验证通过；生产迁移预检与演练仍未完成，暂不具备上线条件。详细范围见 `partial-facts-scope.md`。
+
+## 12. Admin API 模块化试点证据（2026-12-22）
+
+- `go -C gateway test -v ./internal/modules/adminapi ./internal/modules/facts`：退出码 0；Admin HTTP 契约测试、9 个 Admin PostgreSQL 测试和 5 个事实 PostgreSQL 测试均在本地 PostgreSQL 执行通过。
+- `go -C gateway test ./...`：退出码 0。
+- `go -C gateway vet ./...`：退出码 0。
+- 独立静态审核：发现读模型边界、数据库测试缺口和跨模块测试依赖；读模型例外已获项目负责人批准并写入规范，Overview 测试已迁入 `adminapi`，六个查询均已补充 PostgreSQL 测试。
+- 真实 PostgreSQL 查询验证：已在本地 PostgreSQL 执行通过，六个查询、空表、非法 Token 和聚合饱和均覆盖。
+- 前端构建与浏览器测试：未执行；本轮未修改前端，且对外 API 契约保持不变。
+
+## 13. facts 契约与模块集成证据（2026-12-22）
+
+- `contracts/facts` 已建立 `Service`、DTO、`ErrFactConflict` 与 `MockService`，`NormalizeUsage` 纳入契约。
+- `modules/facts` 已实现契约；`httpapi` 只依赖 `contractfacts.Service`，不导入模块实现。
+- 旧 `store/facts.go`、`usage.go` 及旧测试已从主工作区移除。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL：`modules/facts` 5 个测试、`modules/adminapi` 9 个测试通过。
+- 独立集成审核：治理阻塞关闭，未发现代码层面阻塞。
+- 生产迁移预检与维护窗口演练：未执行，仍为上线前置条件。
+
+## 14. auth/routing 契约与集成证据（2026-12-22）
+
+- `contracts/auth` 与 `contracts/routing` 已建立，模块提供方已采纳。
+- `httpapi` 的 Bearer 中间件和别名查询已切换到契约服务；旧 `internal/auth`、Store 鉴权与别名查询已移除。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL：`modules/auth` 4 个测试、`modules/routing` 2 个测试通过。
+- 独立审核：模块与集成均未发现代码层面阻塞。
+- 本批为行为保持集成，不改变 401、404、HTTP Schema 或数据库结构；生产迁移与部署未执行。
+
+## 15. provider 与流式事实集成证据（2026-12-22）
+
+- `contracts/provider` 与 `modules/provider` 已建立，TokenHub 行为保持迁入模块；旧 `internal/provider` 已移除。
+- `contracts/facts.Service.FinalizeStream` 已实现；流式最终化复用事务、幂等、冲突和 10 秒脱离取消上下文。
+- 流式取消/断开记录 `error + client_cancelled` 或对应错误码，并保留合法 `actual` Usage；非流式错误仍强制 `unknown`。
+- Usage 多块按完整度优先；不伪造 `[DONE]`，不新增 SSE 错误事件，不在 200 后改状态码。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL：`modules/facts` 7 个测试通过；其余模块数据库测试保持通过。
+- 独立审核：首包前调用期间取消、写失败 Usage 保留、包装错误分类阻塞均已关闭。
+- 未执行：真实上游 SSE、并发/故障注入、004 生产迁移预检与演练、生产部署。
+
+## 17. inference 应用模块重构证据（2026-12-22）
+
+- `contracts/inference` 已建立 `Service`、`StreamSink`、`ProviderResolver`、`Observer` 和 HTTP 无关错误码。
+- `modules/inference` 已接管非流式/流式编排、Usage 选择、终态分类和 Facts 最终化；不依赖 `net/http`、Prometheus 或 Store。
+- `transport/sse` 已独立实现原始行读取、Usage 提取和 `[DONE]` 识别。
+- HTTP 层已薄化为 `chat_handler.go` 与 `stream_writer.go`，只做协议适配和错误码映射。
+- `observability.Observer` 接管指标和结构化日志，持久化失败日志包含 `request_id`、`attempt_id`、`phase`。
+- 旧 `httpapi/chat.go`、`store/queries.go`、`lifecycle.go` 已删除。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL 全量回归通过。
+- 独立审核：日志追踪字段恢复，未发现代码层面阻塞。
+
+## 18. 静态多 Provider 证据（2026-12-23）
+
+- `OpenAICompatible` 支持具名 HTTP/SSE Provider，TokenHub 保持兼容。
+- `PROVIDERS_JSON` 支持多实例配置、严格校验和旧 `PROVIDER_A_*` 回退。
+- Registry 多实例注册，未知名称不可解析，配置错误启动 fail-fast。
+- 端到端测试验证 `alias-a`/`alias-b` 分别命中 `provider-a`/`provider-b`，事实记录对应 Provider。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL 全量回归通过。
+- 独立审核：无代码阻塞。
+- 未实现自动 Failover、健康检查或权重策略；Admin 多 Provider 运行时展示已在第 19 节收口。
+
+## 19. Admin 多 Provider 展示证据（2026-12-23）
+
+- `adminapi.ProviderConfig` 支持具名 `ProviderRuntime` 映射，优先于旧 TokenHub 字段。
+- `PROVIDERS_JSON` 模式不再回退旧 TokenHub 配置，避免展示未注册 Provider。
+- `/admin/providers` 正确展示各 Provider 的 BaseURL 与 KeyConfigured，不返回 API Key。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL 全量回归通过。
+- 独立审核：回退范围阻塞已关闭，无代码阻塞。
+
+## 20. 请求体限制与限流设计证据（2026-12-23）
+
+- `MAX_REQUEST_BODY_BYTES` 默认 1 MiB，非法或非正值启动 fail-fast。
+- Chat 请求体使用 `http.MaxBytesReader`，超限返回 413；边界大小、chunked、stream 和仅 Chat 生效均有测试。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- 真实 PostgreSQL 全量回归通过。
+- `docs/engineering/ratelimit-design.md` 已纳入；D-07 与 M1 参数确认后，Redis 限流已在第 21 节完成实施与测试。
+
+## 21. Redis RPM 限流证据（2026-12-23）
+
+- D-07 已确认 M1 接入 Redis；APIKeyID、滑动窗口、fail-open、默认 60 RPM 已确认。
+- `contracts/ratelimit` 与 `modules/ratelimit` 已实现，Lua 原子两桶加权计数。
+- HTTP 鉴权后执行限流；429 返回 `Retry-After` 和 `rate_limit_error`，不进入 inference、不写事实。
+- Redis 故障 fail-open，记录 `gateway_rate_limit_checks_total{result=allowed|limited|error}`。
+- 主工作区 `go -C gateway test -count=1 ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`：退出码 0。
+- miniredis 覆盖窗口、超限、衰减、并发原子性和后端错误；真实 Redis/多实例验收未执行。
+- 独立审核：无代码阻塞。
+- 真实 Redis：`TEST_REDIS_ADDR` 门控的窗口恢复、32 并发原子性与两实例共享限额用例已在本机 Redis 7 执行通过。
+
+## 16. 流式事实加固测试矩阵（2026-12-23，测试窗口）
+
+本窗口仅补充/加强测试与测试辅助代码，未修改生产实现、公共契约、迁移或 `migrations/`。设计依据为 `docs/m1/streaming-facts-design.md` 第 7/10 节。
+
+### 16.1 `modules/facts` 真实 PostgreSQL（`gateway/internal/modules/facts/postgres_test.go`）
+
+| 关键场景 | 测试函数 | 预期断言 | 本窗口执行状态 |
+|---|---|---|---|
+| `FinalizeStream` 相同事实并发幂等 | `TestFinalizeStreamConcurrentIdenticalPostgres` | 8 并发全部返回 nil；`request_logs=1`、`usage_events=1`；提交行与事实逐字段一致 | 已编写；未执行（本窗口无 `TEST_DATABASE_URL`），待主控统一执行 |
+| `FinalizeStream` 不同事实并发冲突 | `TestFinalizeStreamConcurrentConflictingPostgres` | 8 并发仅 1 成功、其余 `ErrFactConflict`；`1/1` 行；提交的请求+Usage 组合必须等于某一候选事实，无混合态 | 已编写；未执行，待主控统一执行 |
+| `FinalizeStream` 事务回滚（注入 `usage_events` 触发器失败） | `TestFinalizeStreamRollbackPostgres` | 错误包装 `insert usage fact` + `injected usage failure`；回滚后 `request_logs=0`、`usage_events=0` | 已编写；未执行，待主控统一执行 |
+| 取消+actual 与 unknown 并发竞争 | `TestFinalizeStreamCancellationVsUnknownConcurrentPostgres` | 两种候选事实各 4 并发，共 8：胜出事实的 4 次相同最终化幂等成功（4 nil），落选事实的 4 次返回 `ErrFactConflict`；`1/1` 行；提交行必须完整匹配 `error/client_cancelled + actual` 或 `error/client_cancelled + unknown` 之一，无混合态 | 已编写；未执行，待主控统一执行 |
+
+### 16.2 `httpapi` 流式（`gateway/internal/httpapi/stream_test.go`）
+
+| 关键场景 | 测试函数 | 预期断言 | 本窗口执行状态 |
+|---|---|---|---|
+| 最终化失败不重试且仅调用一次（首包前 500 / 首包后 200） | `TestStreamFactsFinalizationFailureNoRetry`（新增）、`TestStreamFactsPreFirstChunkFinalizationFailure`、`TestStreamFactsFinalizationFailureAfterHeaders`（加强） | `FinalizeStream=1`、`ChatCompletionsStream=1`；`gateway_fact_persistence_failures_total` 增量恰为 1 | 已执行，PASS |
+| 首包前最终化失败返回 500 | `TestStreamFactsPreFirstChunkFinalizationFailure`、`TestStreamFactsFinalizationFailureNoRetry/pre-first-chunk_failure_returns_500` | 500 且不回显上游错误正文；事实调用一次；持久化失败指标 +1；`RequestsTotal{status=error}` +1、`RequestDuration` 样本 +1（事实未落库也计入请求指标） | 已执行，PASS |
+| 首包后失败保持 200 且指标递增 | `TestStreamFactsFinalizationFailureAfterHeaders`、`TestStreamFactsFinalizationFailureNoRetry/after-headers_failure_keeps_200_and_does_not_fabricate_[DONE]` | 200 且 SSE 原样转发、不伪造 `[DONE]`；事实调用一次；持久化失败指标 +1；`RequestsTotal{status=error}` +1 | 已执行，PASS |
+| 上游断开不伪造 `[DONE]` | `TestStreamFactsUpstreamDisconnect`（加强，含 `io.ErrUnexpectedEOF` 与连接重置） | 200；响应体逐字节等于上游已发内容、无 `[DONE]`；`error/upstream_disconnect` 或 `error/upstream_read_error`；保留合法 `actual` Usage；事实调用一次；错误请求指标 +1 | 已执行，PASS |
+| 调用上游期间取消 | `TestStreamFactsCancellationDuringProviderCall`（加强，含包装取消与传输错误两类） | 上游 ctx 取消后调用一次；无响应体；`error/client_cancelled` + `unknown` + `http_status=0`；事实调用一次；持久化失败指标不变 | 已执行，PASS |
+| Provider 忽略 ctx 仍返回流时取消 | `TestStreamFactsCancellationAfterProviderReturnsStream`（新增） | 不发送 200/SSE 头、无响应体；`error/client_cancelled` + `unknown` + `http_status=0`；上游调用一次、事实调用一次；流被关闭、无上游重试 | 已执行，PASS |
+| 写失败保留 Usage | `TestStreamFactsWriteFailureRetainsUsage`（加强，含失败行/更早行上的 Usage） | 200 已发；`error/downstream_write_error`；`actual` Token 完整保留；事实调用一次；错误请求指标 +1 | 已执行，PASS |
+
+### 16.3 本窗口执行证据与发现
+
+- `go -C gateway test -count=1 ./...`：退出码 0，全部本地测试通过；`modules/facts` 中 11 个 `TEST_DATABASE_URL` 门控测试（含本窗口新增 4 个）按设计跳过。
+- `go -C gateway vet ./...`：退出码 0。
+- 本会话环境 `TEST_DATABASE_URL` 未设置且无 `psql`，真实 PostgreSQL 用例未在本地执行；不得据此判定已通过。
+- 原观察项已由项目负责人批准并由集成窗口修复（生产代码与断言均已更新）：
+  1. 首包前 `client_cancelled` 未发送响应，`request_logs.http_status` 由 502 改为 0；`TestStreamFactsPreFirstChunkCancellation`、`TestStreamFactsCancellationDuringProviderCall` 与 `TestStreamFactsCancellationAfterProviderReturnsStream` 均断言该字段。
+  2. 首包前最终化失败也递增 `gateway_requests_total{status=error}` 与 `RequestDuration`，保持返回 500、不重试；`TestStreamFactsFinalizationFailureNoRetry` 断言错误请求与耗时样本各 +1。
+  3. `ChatCompletionsStream` 返回后、发送 200/SSE 头前再次检查 `r.Context().Err()`；已取消则落 `error/client_cancelled/unknown`、不发送 200、不重试上游，`TestStreamFactsCancellationAfterProviderReturnsStream` 覆盖 Provider 忽略 ctx 仍返回流的场景。
+
+## 22. GitHub Actions CI 证据（2026-12-23）
+
+- 新增 `.github/workflows/ci.yml`：Go、PostgreSQL 17、Redis 7、前端 lint/build、迁移和差异门禁。
+- 本地等价执行：Go 全量测试（含真实 PostgreSQL/Redis）、vet、build 均通过。
+- 前端 `npm ci`、lint、build 通过；lint 有 5 个既有警告，build 有大包警告，无错误。
+- `go mod tidy` 稳定，YAML lint 通过，独立审核无阻塞。
+- CI 尚未在 GitHub 实际运行，需提交并推送后验证。
