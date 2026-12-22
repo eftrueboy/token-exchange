@@ -309,4 +309,12 @@
 - 本地等价执行：Go 全量测试（含真实 PostgreSQL/Redis）、vet、build 均通过。
 - 前端 `npm ci`、lint、build 通过；lint 有 5 个既有警告，build 有大包警告，无错误。
 - `go mod tidy` 稳定，YAML lint 通过，独立审核无阻塞。
-- CI 尚未在 GitHub 实际运行，需提交并推送后验证。
+- GitHub Actions 首次运行已成功：`4c4577e`，Go/PostgreSQL/Redis/前端/差异门禁全部通过。
+
+## 23. 真实上游 Provider Smoke Test（2026-12-23）
+
+- 新增 `PROVIDER_REAL_UPSTREAM=1` 与 `PROVIDER_A_*` 双重门控，普通 CI 默认跳过。
+- 真实 TokenHub 非流式：HTTP 200、JSON 可解析、`choices` 非空，执行通过。
+- 真实 TokenHub 流式：SSE 包含 `data:` 与 `[DONE]`，执行通过。
+- 请求使用最小 `max_tokens=1`，30 秒上下文超时，不输出 API Key。
+- 独立审核：无代码阻塞。
