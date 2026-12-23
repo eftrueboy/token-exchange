@@ -48,6 +48,7 @@ docs/
 - API Key 哈希鉴权。
 - 模型别名映射和上游模型名改写。
 - 请求日志、原始 Usage JSON 和基础 Prometheus 指标。
+- Provider 结构化错误分类与被动健康观测：仅 `http_5xx`/`timeout`/`connection`/`stream_interrupted`/`unknown` 计入连续失败并维护 `healthy` / `degraded` / `unavailable` 状态（0～2 / 3～4 / ≥5，成功清零）；`http_4xx`/`http_429` 计入 `gateway_provider_requests_total{result=failure}` 但对健康中性，客户端取消与下游写失败不计为 Provider 故障；新增 `gateway_provider_requests_total{provider,result}` 与 `gateway_provider_health_state{provider,state}` 指标及状态变化脱敏日志；**仅观测**，不拒绝请求、不熔断、不 Failover、不主动探测。
 - 只读 Admin API。
 - 管理后台登录、Dashboard、Playground、请求、用量和模型页面。
 

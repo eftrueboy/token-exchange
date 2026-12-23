@@ -58,6 +58,7 @@ type noopObserver struct{}
 
 func (noopObserver) RequestCompleted(string, string, string, time.Duration, contractfacts.Usage) {}
 func (noopObserver) FactPersistenceFailed(string, string, string, string, string, error)         {}
+func (noopObserver) ProviderRequestCompleted(string, contractprovider.ErrorKind)                 {}
 
 // NewService returns the real provider of contractinference.Service. A nil
 // observer is replaced by a no-op; nil routing/providers/facts are handled
@@ -139,8 +140,10 @@ func (s *service) Complete(ctx context.Context, req contractinference.Request) (
 		if err == nil {
 			err = errors.New("provider returned no response")
 		}
+		s.observer.ProviderRequestCompleted(alias.Provider, classifyProviderError(ctx, err))
 		return s.completeUpstreamFailure(ctx, req, factReq, alias.Provider, start, err)
 	}
+	s.observer.ProviderRequestCompleted(alias.Provider, "")
 
 	var parsed struct {
 		Usage json.RawMessage `json:"usage"`
@@ -240,6 +243,7 @@ func (s *service) Stream(ctx context.Context, req contractinference.Request, sin
 		if err == nil {
 			err = errors.New("provider returned no stream")
 		}
+		s.observer.ProviderRequestCompleted(alias.Provider, classifyProviderError(ctx, err))
 		// 上游建连期间客户端取消优先于传输错误。
 		if ctx.Err() != nil {
 			return s.finalizeStreamBeforeFirstChunk(ctx, req, factReq, errorCodeClientCancelled, ctx.Err())
@@ -300,6 +304,14 @@ func (s *service) Stream(ctx context.Context, req contractinference.Request, sin
 		s.observer.FactPersistenceFailed(factReq.RequestID, factReq.AttemptID, req.ModelAlias, alias.Provider, phaseStream, finalizeErr)
 	}
 	s.observer.RequestCompleted(req.ModelAlias, alias.Provider, result.Status, time.Since(start), usage)
+	// 200 后终态：客户端取消与下游写失败不是 Provider 故障，不计入健康统计。
+	switch {
+	case ctxErr != nil, writeErr != nil:
+	case result.Status == "success":
+		s.observer.ProviderRequestCompleted(alias.Provider, "")
+	default:
+		s.observer.ProviderRequestCompleted(alias.Provider, classifyStreamReadError(readErr))
+	}
 	return contractinference.StreamOutcome{Started: started, Facts: result}, terminalStreamError(ctxErr, writeErr, readErr)
 }
 
@@ -433,6 +445,41 @@ func classifyStreamResult(ctxErr, writeErr, readErr error, latency int,
 		result.Status, result.ErrorCode = "error", errorCodeUpstreamRead
 	}
 	return result
+}
+
+// classifyProviderError maps a pre-first-chunk upstream failure to a stable
+// ErrorKind for passive health observation. Client cancellation takes priority;
+// a structured provider.Error preserves its kind; unclassified errors fall back
+// to unknown.
+func classifyProviderError(ctx context.Context, err error) contractprovider.ErrorKind {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return contractprovider.KindCanceled
+	}
+	var providerErr *contractprovider.Error
+	if errors.As(err, &providerErr) && providerErr.Kind != "" {
+		return providerErr.Kind
+	}
+	if errors.Is(err, context.Canceled) {
+		return contractprovider.KindCanceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return contractprovider.KindTimeout
+	}
+	return contractprovider.KindUnknown
+}
+
+// classifyStreamReadError maps an abnormal post-200 upstream read failure to an
+// ErrorKind. The stream has already started, so this only updates passive health
+// for subsequent requests; it never changes the current response.
+func classifyStreamReadError(readErr error) contractprovider.ErrorKind {
+	var providerErr *contractprovider.Error
+	if errors.As(readErr, &providerErr) && providerErr.Kind != "" {
+		return providerErr.Kind
+	}
+	if errors.Is(readErr, context.DeadlineExceeded) {
+		return contractprovider.KindTimeout
+	}
+	return contractprovider.KindStreamInterrupted
 }
 
 // terminalStreamError maps post-200 terminal states to contract error codes.

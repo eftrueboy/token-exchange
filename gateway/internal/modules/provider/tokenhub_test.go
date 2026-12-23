@@ -6,11 +6,16 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	contractprovider "token-exchange/gateway/internal/contracts/provider"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -51,6 +56,68 @@ func assertUnwrappedError(t *testing.T, err error) {
 	if errors.Unwrap(err) != nil {
 		t.Fatalf("error %q must not wrap a cause or sentinel", err)
 	}
+}
+
+func assertStructuredError(t *testing.T, err error, wantProvider string, wantKind contractprovider.ErrorKind, wantStatus int) *contractprovider.Error {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected a structured provider error, got nil")
+	}
+	var pe *contractprovider.Error
+	if !errors.As(err, &pe) {
+		t.Fatalf("error = %q (%T), want *contractprovider.Error", err, err)
+	}
+	if pe.Provider != wantProvider {
+		t.Errorf("Provider = %q, want %q", pe.Provider, wantProvider)
+	}
+	if pe.Kind != wantKind {
+		t.Errorf("Kind = %q, want %q", pe.Kind, wantKind)
+	}
+	if pe.HTTPStatus != wantStatus {
+		t.Errorf("HTTPStatus = %d, want %d", pe.HTTPStatus, wantStatus)
+	}
+	if pe.Cause == nil {
+		t.Error("Cause = nil, want sanitized cause preserved for errors.Is")
+	} else {
+		if errors.Unwrap(err) != pe.Cause {
+			t.Errorf("errors.Unwrap(err) = %v, want Cause %v", errors.Unwrap(err), pe.Cause)
+		}
+		if !errors.Is(err, pe.Cause) {
+			t.Error("errors.Is(err, Cause) = false, want true")
+		}
+	}
+	if !contractprovider.IsKind(err, wantKind) {
+		t.Errorf("IsKind(err, %q) = false, want true", wantKind)
+	}
+	return pe
+}
+
+type timeoutError struct{ msg string }
+
+func (e *timeoutError) Error() string   { return e.msg }
+func (e *timeoutError) Timeout() bool   { return true }
+func (e *timeoutError) Temporary() bool { return true }
+
+type failingBody struct {
+	prefix    []byte
+	err       error
+	readBytes int
+	closed    int
+}
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if len(b.prefix) > 0 {
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		b.readBytes += n
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *failingBody) Close() error {
+	b.closed++
+	return nil
 }
 
 func TestTokenHubClientConfigAndName(t *testing.T) {
@@ -147,9 +214,10 @@ func TestTokenHubChatCompletionsReadsAndClosesBody(t *testing.T) {
 }
 
 func TestTokenHubChatCompletionsUpstreamError(t *testing.T) {
+	const secret = "rate limited secret body"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+		_, _ = w.Write([]byte(`{"error":"` + secret + `"}`))
 	}))
 	defer server.Close()
 
@@ -158,8 +226,10 @@ func TestTokenHubChatCompletionsUpstreamError(t *testing.T) {
 	if resp != nil {
 		t.Fatalf("response = %#v, want nil", resp)
 	}
-	assertPlainError(t, err, "429", "rate limited")
-	assertUnwrappedError(t, err)
+	pe := assertStructuredError(t, err, "tokenhub", contractprovider.KindHTTP429, http.StatusTooManyRequests)
+	if strings.Contains(err.Error(), secret) || strings.Contains(pe.Cause.Error(), secret) {
+		t.Fatalf("error = %q, Cause = %q, must not expose upstream response body", err, pe.Cause)
+	}
 }
 
 func TestTokenHubChatCompletionsTransportError(t *testing.T) {
@@ -175,7 +245,7 @@ func TestTokenHubChatCompletionsTransportError(t *testing.T) {
 	if resp != nil {
 		t.Fatalf("response = %#v, want nil", resp)
 	}
-	assertPlainError(t, err, "context canceled")
+	assertStructuredError(t, err, "tokenhub", contractprovider.KindCanceled, 0)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want standard context.Canceled propagation", err)
 	}
@@ -257,7 +327,7 @@ func TestTokenHubChatCompletionsStreamBodyOwnedByCaller(t *testing.T) {
 }
 
 func TestTokenHubChatCompletionsStreamUpstreamError(t *testing.T) {
-	const errorBody = "upstream failed"
+	const errorBody = "upstream failed secret"
 	body := &trackingBody{Reader: strings.NewReader(errorBody)}
 	p := NewTokenHub("https://example.invalid", "test-key")
 	p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -273,8 +343,10 @@ func TestTokenHubChatCompletionsStreamUpstreamError(t *testing.T) {
 	if stream != nil {
 		t.Fatalf("stream = %#v, want nil", stream)
 	}
-	assertPlainError(t, err, "500", errorBody)
-	assertUnwrappedError(t, err)
+	pe := assertStructuredError(t, err, "tokenhub", contractprovider.KindHTTP5xx, http.StatusInternalServerError)
+	if strings.Contains(err.Error(), errorBody) || strings.Contains(pe.Cause.Error(), errorBody) {
+		t.Fatalf("error = %q, Cause = %q, must not expose upstream response body", err, pe.Cause)
+	}
 	if body.readBytes != len(errorBody) {
 		t.Fatalf("error body read %d bytes, want %d", body.readBytes, len(errorBody))
 	}
@@ -296,7 +368,7 @@ func TestTokenHubChatCompletionsStreamTransportError(t *testing.T) {
 	if stream != nil {
 		t.Fatalf("stream = %#v, want nil", stream)
 	}
-	assertPlainError(t, err, "context canceled")
+	assertStructuredError(t, err, "tokenhub", contractprovider.KindCanceled, 0)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want standard context.Canceled propagation", err)
 	}
@@ -470,7 +542,7 @@ func TestOpenAICompatibleCustomNameHTTPBehavior(t *testing.T) {
 }
 
 func TestOpenAICompatibleCustomNameUpstreamErrors(t *testing.T) {
-	const errorBody = `{"error":"rate limited"}`
+	const errorBody = `{"error":"rate limited secret"}`
 	body := &trackingBody{Reader: strings.NewReader(errorBody)}
 	p, err := NewOpenAICompatible("partner-c", "https://example.invalid", "test-key")
 	if err != nil {
@@ -489,8 +561,10 @@ func TestOpenAICompatibleCustomNameUpstreamErrors(t *testing.T) {
 	if resp != nil {
 		t.Fatalf("response = %#v, want nil", resp)
 	}
-	assertPlainError(t, err, "429", "rate limited")
-	assertUnwrappedError(t, err)
+	pe := assertStructuredError(t, err, "partner-c", contractprovider.KindHTTP429, http.StatusTooManyRequests)
+	if strings.Contains(err.Error(), "rate limited secret") || strings.Contains(pe.Cause.Error(), "rate limited secret") {
+		t.Fatalf("error = %q, Cause = %q, must not expose upstream response body", err, pe.Cause)
+	}
 	if body.closed != 1 {
 		t.Fatalf("body closed %d times, want 1", body.closed)
 	}
@@ -508,8 +582,10 @@ func TestOpenAICompatibleCustomNameUpstreamErrors(t *testing.T) {
 	if stream != nil {
 		t.Fatalf("stream = %#v, want nil", stream)
 	}
-	assertPlainError(t, err, "429", "rate limited")
-	assertUnwrappedError(t, err)
+	pe = assertStructuredError(t, err, "partner-c", contractprovider.KindHTTP429, http.StatusTooManyRequests)
+	if strings.Contains(err.Error(), "rate limited secret") || strings.Contains(pe.Cause.Error(), "rate limited secret") {
+		t.Fatalf("error = %q, Cause = %q, must not expose upstream response body", err, pe.Cause)
+	}
 	if streamBody.readBytes != len(errorBody) || streamBody.closed != 1 {
 		t.Fatalf("stream error body read %d bytes and closed %d times, want %d bytes and 1 close",
 			streamBody.readBytes, streamBody.closed, len(errorBody))
@@ -544,5 +620,392 @@ func TestTokenHubAliasCompatibility(t *testing.T) {
 	unvalidated := NewTokenHub("not-a-url", "test-key")
 	if unvalidated == nil || unvalidated.Name() != "tokenhub" || unvalidated.baseURL != "not-a-url" {
 		t.Fatalf("NewTokenHub(\"not-a-url\") = %#v, want non-nil tokenhub with unchanged baseURL", unvalidated)
+	}
+}
+
+func TestOpenAICompatibleHTTPStatusClassification(t *testing.T) {
+	cases := []struct {
+		status int
+		kind   contractprovider.ErrorKind
+	}{
+		{http.StatusBadRequest, contractprovider.KindHTTP4xx},
+		{http.StatusUnauthorized, contractprovider.KindHTTP4xx},
+		{http.StatusForbidden, contractprovider.KindHTTP4xx},
+		{http.StatusNotFound, contractprovider.KindHTTP4xx},
+		{http.StatusUnprocessableEntity, contractprovider.KindHTTP4xx},
+		{http.StatusTooManyRequests, contractprovider.KindHTTP429},
+		{http.StatusInternalServerError, contractprovider.KindHTTP5xx},
+		{http.StatusBadGateway, contractprovider.KindHTTP5xx},
+		{http.StatusServiceUnavailable, contractprovider.KindHTTP5xx},
+	}
+	const secret = "upstream-secret-body"
+
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			for _, streaming := range []bool{false, true} {
+				name := "non_stream"
+				if streaming {
+					name = "stream"
+				}
+				t.Run(name, func(t *testing.T) {
+					body := &trackingBody{Reader: strings.NewReader(`{"error":"` + secret + `"}`)}
+					p := NewTokenHub("https://example.invalid", "test-key")
+					p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.status,
+							Body:       body,
+							Header:     make(http.Header),
+							Request:    r,
+						}, nil
+					})
+					req := ChatRequest{Body: []byte(`{}`)}
+					var err error
+					if streaming {
+						var stream io.ReadCloser
+						stream, err = p.ChatCompletionsStream(context.Background(), req)
+						if stream != nil {
+							t.Fatalf("stream = %#v, want nil", stream)
+						}
+					} else {
+						var resp *ChatResponse
+						resp, err = p.ChatCompletions(context.Background(), req)
+						if resp != nil {
+							t.Fatalf("response = %#v, want nil", resp)
+						}
+					}
+					pe := assertStructuredError(t, err, "tokenhub", tc.kind, tc.status)
+					if pe.RetryAfter != 0 {
+						t.Errorf("RetryAfter = %v, want 0 without Retry-After header", pe.RetryAfter)
+					}
+					if strings.Contains(err.Error(), secret) || strings.Contains(pe.Cause.Error(), secret) {
+						t.Fatalf("error = %q, Cause = %q, must not expose upstream response body", err, pe.Cause)
+					}
+					if body.closed != 1 {
+						t.Errorf("body closed %d times, want 1", body.closed)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleRetryAfterParsing(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		check  func(t *testing.T, got time.Duration)
+	}{
+		{name: "seconds", header: "5", check: func(t *testing.T, got time.Duration) {
+			if got != 5*time.Second {
+				t.Errorf("RetryAfter = %v, want 5s", got)
+			}
+		}},
+		{name: "zero seconds", header: "0", check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+		{name: "negative seconds", header: "-3", check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+		{name: "invalid text", header: "soon", check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+		{name: "overflow seconds", header: "999999999999999999999", check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+		{name: "http date in future", header: time.Now().UTC().Add(3 * time.Second).Format(http.TimeFormat), check: func(t *testing.T, got time.Duration) {
+			if got <= 0 || got > 3*time.Second {
+				t.Errorf("RetryAfter = %v, want (0, 3s]", got)
+			}
+		}},
+		{name: "http date in past", header: time.Now().UTC().Add(-10 * time.Second).Format(http.TimeFormat), check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+		{name: "missing header", header: "", check: func(t *testing.T, got time.Duration) {
+			if got != 0 {
+				t.Errorf("RetryAfter = %v, want 0", got)
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, streaming := range []bool{false, true} {
+				name := "non_stream"
+				if streaming {
+					name = "stream"
+				}
+				t.Run(name, func(t *testing.T) {
+					body := &trackingBody{Reader: strings.NewReader(`{"error":"slow down secret"}`)}
+					p := NewTokenHub("https://example.invalid", "test-key")
+					p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						h := make(http.Header)
+						if tc.header != "" {
+							h.Set("Retry-After", tc.header)
+						}
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Body:       body,
+							Header:     h,
+							Request:    r,
+						}, nil
+					})
+					req := ChatRequest{Body: []byte(`{}`)}
+					var err error
+					if streaming {
+						var stream io.ReadCloser
+						stream, err = p.ChatCompletionsStream(context.Background(), req)
+						if stream != nil {
+							t.Fatalf("stream = %#v, want nil", stream)
+						}
+					} else {
+						var resp *ChatResponse
+						resp, err = p.ChatCompletions(context.Background(), req)
+						if resp != nil {
+							t.Fatalf("response = %#v, want nil", resp)
+						}
+					}
+					pe := assertStructuredError(t, err, "tokenhub", contractprovider.KindHTTP429, http.StatusTooManyRequests)
+					tc.check(t, pe.RetryAfter)
+					if strings.Contains(err.Error(), "slow down secret") {
+						t.Errorf("error = %q, must not expose upstream response body", err)
+					}
+					if body.closed != 1 {
+						t.Errorf("body closed %d times, want 1", body.closed)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleTransportErrorClassification(t *testing.T) {
+	unknownErr := errors.New("unclassified transport failure")
+	cases := []struct {
+		name      string
+		transport error
+		kind      contractprovider.ErrorKind
+		wantIs    error
+		wantOmit  string
+	}{
+		{
+			name:      "context canceled",
+			transport: context.Canceled,
+			kind:      contractprovider.KindCanceled,
+			wantIs:    context.Canceled,
+		},
+		{
+			name:      "context deadline exceeded",
+			transport: context.DeadlineExceeded,
+			kind:      contractprovider.KindTimeout,
+			wantIs:    context.DeadlineExceeded,
+		},
+		{
+			name:      "net.Error timeout",
+			transport: &timeoutError{msg: "net/http: timeout awaiting response headers"},
+			kind:      contractprovider.KindTimeout,
+		},
+		{
+			name:      "dial refused",
+			transport: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			kind:      contractprovider.KindConnection,
+		},
+		{
+			name:      "connection reset",
+			transport: syscall.ECONNRESET,
+			kind:      contractprovider.KindConnection,
+			wantIs:    syscall.ECONNRESET,
+		},
+		{
+			name:      "unexpected EOF before headers",
+			transport: io.ErrUnexpectedEOF,
+			kind:      contractprovider.KindConnection,
+			wantIs:    io.ErrUnexpectedEOF,
+		},
+		{
+			name:      "url.Error strips request URL",
+			transport: &url.Error{Op: "Post", URL: "https://user:topsecret@example.invalid/chat/completions", Err: syscall.ECONNREFUSED},
+			kind:      contractprovider.KindConnection,
+			wantOmit:  "topsecret",
+		},
+		{
+			name:      "unclassified",
+			transport: unknownErr,
+			kind:      contractprovider.KindUnknown,
+			wantIs:    unknownErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, streaming := range []bool{false, true} {
+				name := "non_stream"
+				if streaming {
+					name = "stream"
+				}
+				t.Run(name, func(t *testing.T) {
+					p := NewTokenHub("https://example.invalid", "test-key")
+					p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						return nil, tc.transport
+					})
+					req := ChatRequest{Body: []byte(`{}`)}
+					var err error
+					if streaming {
+						var stream io.ReadCloser
+						stream, err = p.ChatCompletionsStream(context.Background(), req)
+						if stream != nil {
+							t.Fatalf("stream = %#v, want nil", stream)
+						}
+					} else {
+						var resp *ChatResponse
+						resp, err = p.ChatCompletions(context.Background(), req)
+						if resp != nil {
+							t.Fatalf("response = %#v, want nil", resp)
+						}
+					}
+					pe := assertStructuredError(t, err, "tokenhub", tc.kind, 0)
+					if pe.RetryAfter != 0 {
+						t.Errorf("RetryAfter = %v, want 0", pe.RetryAfter)
+					}
+					if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+						t.Errorf("error = %v, want errors.Is(err, %v)", err, tc.wantIs)
+					}
+					if tc.wantOmit != "" && (strings.Contains(err.Error(), tc.wantOmit) || strings.Contains(pe.Cause.Error(), tc.wantOmit)) {
+						t.Errorf("error = %q, Cause = %q, must not contain %q", err, pe.Cause, tc.wantOmit)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleRealDialAndDeadlineClassification(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := server.URL
+	server.Close()
+
+	p := NewTokenHub(closedURL, "test-key")
+	resp, err := p.ChatCompletions(context.Background(), ChatRequest{Body: []byte(`{}`)})
+	if resp != nil {
+		t.Fatalf("response = %#v, want nil", resp)
+	}
+	assertStructuredError(t, err, "tokenhub", contractprovider.KindConnection, 0)
+
+	stream, err := p.ChatCompletionsStream(context.Background(), ChatRequest{Body: []byte(`{}`)})
+	if stream != nil {
+		t.Fatalf("stream = %#v, want nil", stream)
+	}
+	assertStructuredError(t, err, "tokenhub", contractprovider.KindConnection, 0)
+
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		slow.Close()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	resp, err = NewTokenHub(slow.URL, "test-key").ChatCompletions(ctx, ChatRequest{Body: []byte(`{}`)})
+	if resp != nil {
+		t.Fatalf("response = %#v, want nil", resp)
+	}
+	assertStructuredError(t, err, "tokenhub", contractprovider.KindTimeout, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+}
+
+func TestOpenAICompatibleNonStreamBodyReadClassification(t *testing.T) {
+	readErr := errors.New("body read exploded")
+	cases := []struct {
+		name string
+		err  error
+		kind contractprovider.ErrorKind
+	}{
+		{name: "timeout", err: &timeoutError{msg: "body read timeout"}, kind: contractprovider.KindTimeout},
+		{name: "context deadline", err: context.DeadlineExceeded, kind: contractprovider.KindTimeout},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF, kind: contractprovider.KindConnection},
+		{name: "connection reset", err: syscall.ECONNRESET, kind: contractprovider.KindConnection},
+		{name: "unknown", err: readErr, kind: contractprovider.KindUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &failingBody{prefix: []byte("secret partial body"), err: tc.err}
+			p := NewTokenHub("https://example.invalid", "test-key")
+			p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       body,
+					Header:     make(http.Header),
+					Request:    r,
+				}, nil
+			})
+
+			resp, err := p.ChatCompletions(context.Background(), ChatRequest{Body: []byte(`{}`)})
+			if resp != nil {
+				t.Fatalf("response = %#v, want nil", resp)
+			}
+			pe := assertStructuredError(t, err, "tokenhub", tc.kind, 0)
+			if !errors.Is(err, tc.err) {
+				t.Errorf("error = %v, want errors.Is(err, %v)", err, tc.err)
+			}
+			if strings.Contains(err.Error(), "secret partial body") || strings.Contains(pe.Cause.Error(), "secret partial body") {
+				t.Fatalf("error = %q, Cause = %q, must not expose body content", err, pe.Cause)
+			}
+			if body.closed != 1 {
+				t.Errorf("body closed %d times, want 1", body.closed)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleStreamReadErrorAfterReturnIsNotWrapped(t *testing.T) {
+	readErr := errors.New("stream read exploded after return")
+	body := &failingBody{prefix: []byte("data: partial\n\n"), err: readErr}
+	p := NewTokenHub("https://example.invalid", "test-key")
+	p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       body,
+			Header:     make(http.Header),
+			Request:    r,
+		}, nil
+	})
+
+	stream, err := p.ChatCompletionsStream(context.Background(), ChatRequest{Body: []byte(`{"stream":true}`)})
+	if err != nil {
+		t.Fatalf("ChatCompletionsStream returned error: %v", err)
+	}
+	if stream != body {
+		t.Fatalf("stream = %T, want raw resp.Body %T unwrapped", stream, body)
+	}
+	got, err := io.ReadAll(stream)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("stream read error = %v, want raw %v", err, readErr)
+	}
+	var pe *contractprovider.Error
+	if errors.As(err, &pe) {
+		t.Fatalf("provider wrapped stream read error %v, want caller-side classification", err)
+	}
+	if string(got) != "data: partial\n\n" {
+		t.Errorf("partial stream = %q, want %q", got, "data: partial\n\n")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("caller Close: %v", err)
+	}
+	if body.closed != 1 {
+		t.Errorf("body closed %d times, want 1", body.closed)
 	}
 }

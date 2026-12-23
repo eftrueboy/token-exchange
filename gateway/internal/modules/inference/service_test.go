@@ -93,9 +93,15 @@ type failedCall struct {
 	err                             error
 }
 
+type providerHealthCall struct {
+	providerName string
+	kind         contractprovider.ErrorKind
+}
+
 type testObserver struct {
-	completed []completedCall
-	failed    []failedCall
+	completed      []completedCall
+	failed         []failedCall
+	providerHealth []providerHealthCall
 }
 
 func (o *testObserver) RequestCompleted(modelAlias, providerName, status string, duration time.Duration, usage contractfacts.Usage) {
@@ -104,6 +110,17 @@ func (o *testObserver) RequestCompleted(modelAlias, providerName, status string,
 
 func (o *testObserver) FactPersistenceFailed(requestID, attemptID, modelAlias, providerName, phase string, err error) {
 	o.failed = append(o.failed, failedCall{requestID, attemptID, modelAlias, providerName, phase, err})
+}
+
+func (o *testObserver) ProviderRequestCompleted(providerName string, kind contractprovider.ErrorKind) {
+	o.providerHealth = append(o.providerHealth, providerHealthCall{providerName, kind})
+}
+
+func (o *testObserver) assertProviderHealth(t *testing.T, want ...providerHealthCall) {
+	t.Helper()
+	if !reflect.DeepEqual(o.providerHealth, want) {
+		t.Fatalf("ProviderRequestCompleted = %+v, want %+v", o.providerHealth, want)
+	}
 }
 
 func (o *testObserver) assertFailed(t *testing.T, phase string, wantErr error, wantReq contractfacts.Request) {
@@ -423,6 +440,7 @@ func TestCompleteSuccess(t *testing.T) {
 		call.duration < 0 || !reflect.DeepEqual(call.usage, wantUsage) {
 		t.Fatalf("observer RequestCompleted = %+v, want success with usage %+v", call, wantUsage)
 	}
+	f.observer.assertProviderHealth(t, providerHealthCall{"tokenhub", ""})
 }
 
 func TestCompleteUnknownAlias(t *testing.T) {
@@ -437,6 +455,7 @@ func TestCompleteUnknownAlias(t *testing.T) {
 		len(f.observer.completed) != 0 || len(f.observer.failed) != 0 {
 		t.Fatal("unknown alias must not resolve provider, finalize facts or notify observer")
 	}
+	f.observer.assertProviderHealth(t)
 }
 
 func TestCompleteUpstreamFailure(t *testing.T) {
@@ -495,6 +514,11 @@ func TestCompleteUpstreamFailure(t *testing.T) {
 			if len(f.observer.completed) != 1 || f.observer.completed[0].status != "error" ||
 				f.observer.completed[0].usage.Source != "unknown" || len(f.observer.failed) != 0 {
 				t.Fatalf("observer calls = %+v / %+v", f.observer.completed, f.observer.failed)
+			}
+			if tc.provider == nil {
+				f.observer.assertProviderHealth(t)
+			} else {
+				f.observer.assertProviderHealth(t, providerHealthCall{"tokenhub", contractprovider.KindUnknown})
 			}
 		})
 	}
@@ -613,6 +637,7 @@ func TestStreamSuccess(t *testing.T) {
 		!reflect.DeepEqual(f.observer.completed[0].usage, gotResult.Usage) || len(f.observer.failed) != 0 {
 		t.Fatalf("observer calls = %+v / %+v", f.observer.completed, f.observer.failed)
 	}
+	f.observer.assertProviderHealth(t, providerHealthCall{"tokenhub", ""})
 }
 
 func TestStreamPreFirstChunkCancellation(t *testing.T) {
@@ -653,6 +678,7 @@ func TestStreamPreFirstChunkCancellation(t *testing.T) {
 	if len(f.observer.completed) != 1 || f.observer.completed[0].status != "error" || len(f.observer.failed) != 0 {
 		t.Fatalf("observer calls = %+v / %+v", f.observer.completed, f.observer.failed)
 	}
+	f.observer.assertProviderHealth(t)
 }
 
 func TestStreamCancelDuringProviderCall(t *testing.T) {
@@ -712,6 +738,7 @@ func TestStreamCancelDuringProviderCall(t *testing.T) {
 			if len(f.observer.failed) != 0 {
 				t.Fatalf("unexpected fact persistence failures: %+v", f.observer.failed)
 			}
+			f.observer.assertProviderHealth(t, providerHealthCall{"tokenhub", contractprovider.KindCanceled})
 		})
 	}
 }
@@ -887,6 +914,8 @@ func TestStreamClientCancellationRetainsActualUsage(t *testing.T) {
 		!reflect.DeepEqual(f.observer.completed[0].usage, gotResult.Usage) {
 		t.Fatalf("observer RequestCompleted = %+v, want error with actual usage", f.observer.completed)
 	}
+	// Post-200 client cancellation must not report a Provider health signal.
+	f.observer.assertProviderHealth(t)
 }
 
 func TestStreamWriteFailureRetainsUsage(t *testing.T) {
@@ -1459,3 +1488,97 @@ func TestDependencyBoundary(t *testing.T) {
 }
 
 var errUpstreamUnavailable = errors.New("upstream unavailable")
+
+func TestCompleteProviderHealthObservation(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want contractprovider.ErrorKind
+	}{
+		{"success", nil, ""},
+		{"http 5xx", contractprovider.NewError("tokenhub", contractprovider.KindHTTP5xx, 503, 0, errors.New("upstream status 503")), contractprovider.KindHTTP5xx},
+		{"http 429", contractprovider.NewError("tokenhub", contractprovider.KindHTTP429, 429, time.Second, errors.New("upstream status 429")), contractprovider.KindHTTP429},
+		{"timeout", contractprovider.NewError("tokenhub", contractprovider.KindTimeout, 0, 0, context.DeadlineExceeded), contractprovider.KindTimeout},
+		{"canceled", contractprovider.NewError("tokenhub", contractprovider.KindCanceled, 0, 0, context.Canceled), contractprovider.KindCanceled},
+		{"plain timeout", fmt.Errorf("read: %w", context.DeadlineExceeded), contractprovider.KindTimeout},
+		{"unclassified", errors.New("unexpected failure"), contractprovider.KindUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			f.provider = &contractprovider.MockProvider{
+				ChatCompletionsFunc: func(context.Context, contractprovider.ChatRequest) (*contractprovider.ChatResponse, error) {
+					if tc.err != nil {
+						return nil, tc.err
+					}
+					return &contractprovider.ChatResponse{Body: []byte(`{"usage":{"prompt_tokens":1,"completion_tokens":2}}`), HTTPStatus: 200}, nil
+				},
+			}
+			_, _ = f.svc.Complete(context.Background(), fixtureRequest(false))
+			f.observer.assertProviderHealth(t, providerHealthCall{"tokenhub", tc.want})
+		})
+	}
+}
+
+func TestStreamProviderHealthObservation(t *testing.T) {
+	const chunk = "data: {\"choices\":[]}\n\n"
+	cases := []struct {
+		name         string
+		streamFn     func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error)
+		writeErr     error
+		want         []providerHealthCall
+	}{
+		{
+			name: "pre-first-chunk http 5xx",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return nil, contractprovider.NewError("tokenhub", contractprovider.KindHTTP5xx, 502, 0, errors.New("upstream status 502"))
+			},
+			want: []providerHealthCall{{"tokenhub", contractprovider.KindHTTP5xx}},
+		},
+		{
+			name: "pre-first-chunk connection error",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return nil, contractprovider.NewError("tokenhub", contractprovider.KindConnection, 0, 0, errors.New("connection refused"))
+			},
+			want: []providerHealthCall{{"tokenhub", contractprovider.KindConnection}},
+		},
+		{
+			name: "post-200 clean EOF",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(chunk)), nil
+			},
+			want: []providerHealthCall{{"tokenhub", ""}},
+		},
+		{
+			name: "post-200 upstream disconnect",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return io.NopCloser(&errReader{err: io.ErrUnexpectedEOF}), nil
+			},
+			want: []providerHealthCall{{"tokenhub", contractprovider.KindStreamInterrupted}},
+		},
+		{
+			name: "post-200 upstream timeout",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return io.NopCloser(&errReader{err: context.DeadlineExceeded}), nil
+			},
+			want: []providerHealthCall{{"tokenhub", contractprovider.KindTimeout}},
+		},
+		{
+			name: "post-200 downstream write failure skipped",
+			streamFn: func(context.Context, contractprovider.ChatRequest) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(chunk)), nil
+			},
+			writeErr: errors.New("client wire closed"),
+			want:     nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			f.provider = &contractprovider.MockProvider{ChatCompletionsStreamFunc: tc.streamFn}
+			sink := &sinkRecorder{writeErr: tc.writeErr}
+			_, _ = f.svc.Stream(context.Background(), fixtureRequest(true), sink)
+			f.observer.assertProviderHealth(t, tc.want...)
+		})
+	}
+}

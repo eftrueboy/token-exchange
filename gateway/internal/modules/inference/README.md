@@ -80,6 +80,7 @@ func NewService(
 |---|---|---|
 | `RequestCompleted(modelAlias, providerName, status, duration, usage)` | Complete：上游成功且事实最终化成功（`status=success`）、上游/Provider 解析失败（`status=error`，无论最终化是否成功）。Stream：所有进入首包前最终化或 200 后流式循环的终态（含首包前/200 后事实最终化失败，`status` 取固化结果状态）。 | Complete：别名解析失败或 `routing == nil`、`facts == nil`、上游成功但事实最终化失败（保持当前指标语义）。Stream：别名解析失败或 `routing == nil`、`facts == nil`（未形成可记录事实）。 |
 | `FactPersistenceFailed(requestID, attemptID, modelAlias, providerName, phase, err)` | 每次 `FinalizeNonStream` 或 `FinalizeStream` 返回错误时（`phase` 为 `non_stream` 或 `stream`，含冲突）；以及 `facts == nil` 无法最终化时（构造 `errFactsNotConfigured`）。`requestID`/`attemptID` 始终为本次调用生成的 UUID，与最终化事实请求一致。 | 事实最终化成功、别名解析失败或 `routing == nil`、200 后流式循环正常/异常终态但最终化成功。 |
+| `ProviderRequestCompleted(providerName, kind)` | 被动健康观测信号，仅在实际调用上游后上报：Complete 上游成功传 `""`、上游失败传分类 `contractprovider.ErrorKind`（`*provider.Error` 保真，上下文取消优先判 `canceled`，无法归类用 `unknown`）；Stream 首包前 `ChatCompletionsStream` 失败传对应 `ErrorKind`；200 后正常结束传 `""`、上游读中断/超时传 `stream_interrupted`/`timeout`。`observability` 侧仅 `http_5xx`/`timeout`/`connection`/`stream_interrupted`/`unknown` 计入连续失败，`http_4xx`/`http_429` 对健康中性，`canceled` 跳过。 | Provider 解析失败/未注册（未发起上游调用）、首包前客户端取消、200 后客户端取消或下游 `sink.Write` 失败（均不计为 Provider 故障）、事实落库失败不影响本信号。 |
 
 ## 5. 测试与验证
 
@@ -100,11 +101,11 @@ go -C gateway vet ./...
 1. 在 `main`/`httpapi` 装配 `contractinference.Service`：`inference.NewService(aliasLookup, providerResolver, factsService, observer)`，其中 `providerResolver.Resolve("tokenhub")` 返回 `provider.NewTokenHub(...)`，未注册名称返回 `(nil, false)`。
 2. `httpapi` 只依赖 `contractinference.Service`，不得导入 `modules/inference`；由适配层负责读取请求体、鉴权身份、构造 `Request`（`StartedAt` 传入当前时间）、适配 `StreamSink`（`Start` 写 200 与 SSE 头并 `Flush`，`Write`/`Flush` 原样透传）与错误码映射。
 3. 错误码映射保持现有语义：`unknown_alias`→404、`upstream`→502、`fact_persistence`→首包前 500（首包后不改已发送状态）、`client_cancelled`→首包前不写响应/首包后关闭连接。流式终态错误（如写失败/读错误返回 `CodeUpstream`）在 `Started=true` 后不得再写 HTTP 错误响应体或 `[DONE]`。
-4. `Observer` 实现方把 `RequestCompleted` 映射到 `RequestsTotal`/`RequestDuration`/`TokensTotal`（`usage.Source=="actual"` 时按 `PromptTokens`/`CompletionTokens` 累加），把 `FactPersistenceFailed` 映射到 `FactPersistenceFailures` 与携带 `requestID`/`attemptID` 的结构化日志（兼容 `contractfacts.ErrFactConflict`）。
+4. `Observer` 实现方把 `RequestCompleted` 映射到 `RequestsTotal`/`RequestDuration`/`TokensTotal`（`usage.Source=="actual"` 时按 `PromptTokens`/`CompletionTokens` 累加），把 `FactPersistenceFailed` 映射到 `FactPersistenceFailures` 与携带 `requestID`/`attemptID` 的结构化日志（兼容 `contractfacts.ErrFactConflict`），把 `ProviderRequestCompleted` 映射到 `gateway_provider_requests_total`、`gateway_provider_health_state` 与脱敏状态变化日志（仅观测，不拒绝请求/不熔断/不 Failover）。
 5. HTTP 已切换到 `contractinference.Service`；现有 `httpapi/chat_test.go`、`httpapi/stream_test.go` 全量回归与并发/故障注入测试均已通过。
 
 ## 7. 已知限制
 
-- 依赖 `ProviderResolver` 为未来多 Provider 保留接缝，当前仍为单 Provider 原型；`Provider` 未暴露上游状态码，首包前错误码统一为 `upstream_transport_error`。
+- 依赖 `ProviderResolver` 为未来多 Provider 保留接缝，当前仍为单 Provider 原型；上游状态码经 `*contractprovider.Error.HTTPStatus` 暴露给错误分类与被动健康观测，事实 `error_code` 仍沿用 `upstream_error` / `upstream_transport_error`，首包前错误码未细分。
 - 流式 `TTFT`、Provider 状态码与细分 `usage_status` 属于后续 R2 范围，本模块不实现。
 - 最终化失败不自动重试、不 fail-stop；由 `Observer` 记录并告警。

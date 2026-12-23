@@ -327,3 +327,14 @@
 - 主工作区全量测试、vet、build 通过；`sh -n` 通过。
 - 独立审核：无代码阻塞。
 - 生产数据库迁移未执行，上线前仍须按 `partial-facts-scope.md` 清单完成备份、停写、预检、维护窗口和验收。
+
+## 25. Provider 错误分类与被动健康观测证据（2026-12-23）
+
+- `contracts/provider` 新增结构化 `ErrorKind` 与 `Error`，保留 Cause 追溯。
+- OpenAICompatible 对 HTTP 4xx/429/5xx、超时、连接失败和取消分类，脱敏上游正文与 URL。
+- `contractinference.Observer` 新增 Provider 健康信号；inference 在非流式/流式终态上报。
+- observability 维护被动健康状态：连续失败 0～2 healthy、3～4 degraded、≥5 unavailable；4xx/429 对健康中性，取消跳过。
+- 新增 `gateway_provider_requests_total` 与 `gateway_provider_health_state` 指标。
+- 未实现 Failover、熔断拒绝、主动探测或多 attempt 事实模型。
+- 主工作区全量测试（含真实 PostgreSQL/Redis）、vet、build 通过。
+- 独立审核：无代码阻塞。

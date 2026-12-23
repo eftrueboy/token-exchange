@@ -3,8 +3,9 @@
 // of on a concrete provider implementation.
 //
 // The types and method signatures mirror gateway/internal/provider exactly.
-// This contract introduces no error classification, timeout parameter or
-// streaming event abstraction.
+// Structured error classification lives in error.go; this contract introduces
+// no timeout parameter, streaming event abstraction, failover, circuit-breaker
+// rejection or active probing.
 package provider
 
 import (
@@ -31,10 +32,11 @@ type ChatResponse struct {
 //
 // Name returns the provider identifier. ChatCompletions performs a
 // non-streaming request and returns a ChatResponse only for upstream status
-// below 400; status >= 400 and transport errors are returned as plain errors
-// with no new error classification. ChatCompletionsStream returns the raw
-// upstream response body as an io.ReadCloser; the caller owns closing it, and
-// no streaming event abstraction is introduced.
+// below 400; status >= 400 and transport errors are returned as errors, which
+// may be structured as *Error (see error.go). ChatCompletionsStream returns
+// the raw upstream response body as an io.ReadCloser; the caller owns closing
+// it, no streaming event abstraction is introduced, and stream read failures
+// may be classified as KindStreamInterrupted.
 type Provider interface {
 	Name() string
 	ChatCompletions(ctx context.Context, req ChatRequest) (*ChatResponse, error)

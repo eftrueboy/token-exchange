@@ -43,8 +43,9 @@ func (s *serviceStub) Stream(ctx context.Context, req inference.Request, sink in
 }
 
 type observerStub struct {
-	completed func(string, string, string, time.Duration, facts.Usage)
-	failed    func(string, string, string, string, string, error)
+	completed           func(string, string, string, time.Duration, facts.Usage)
+	failed              func(string, string, string, string, string, error)
+	providerRequestDone func(string, provider.ErrorKind)
 }
 
 func (o *observerStub) RequestCompleted(modelAlias, providerName, status string, duration time.Duration, usage facts.Usage) {
@@ -53,6 +54,10 @@ func (o *observerStub) RequestCompleted(modelAlias, providerName, status string,
 
 func (o *observerStub) FactPersistenceFailed(requestID, attemptID, modelAlias, providerName, phase string, err error) {
 	o.failed(requestID, attemptID, modelAlias, providerName, phase, err)
+}
+
+func (o *observerStub) ProviderRequestCompleted(providerName string, kind provider.ErrorKind) {
+	o.providerRequestDone(providerName, kind)
 }
 
 type resolverStub struct {
@@ -460,12 +465,19 @@ func TestMockObserverForwardsAndPanicsWhenUnconfigured(t *testing.T) {
 	var gotDuration time.Duration
 	var gotUsage facts.Usage
 	var gotErr error
+	var gotProviderName string
+	var gotKind provider.ErrorKind
+	providerCalls := 0
 	mock := &inference.MockObserver{
 		RequestCompletedFunc: func(alias, providerName, status string, d time.Duration, u facts.Usage) {
 			gotAlias, gotProvider, gotStatus, gotDuration, gotUsage = alias, providerName, status, d, u
 		},
 		FactPersistenceFailedFunc: func(requestID, attemptID, alias, providerName, phase string, err error) {
 			gotRequestID, gotAttemptID, gotAlias, gotProvider, gotPhase, gotErr = requestID, attemptID, alias, providerName, phase, err
+		},
+		ProviderRequestCompletedFunc: func(providerName string, kind provider.ErrorKind) {
+			providerCalls++
+			gotProviderName, gotKind = providerName, kind
 		},
 	}
 	mock.RequestCompleted("alias-1", "tokenhub", "success", duration, usage)
@@ -479,6 +491,11 @@ func TestMockObserverForwardsAndPanicsWhenUnconfigured(t *testing.T) {
 		t.Errorf("FactPersistenceFailed args mismatch: %q %q %q %q %q %v",
 			gotRequestID, gotAttemptID, gotAlias, gotProvider, gotPhase, gotErr)
 	}
+	mock.ProviderRequestCompleted("tokenhub", provider.KindHTTP5xx)
+	if providerCalls != 1 || gotProviderName != "tokenhub" || gotKind != provider.KindHTTP5xx {
+		t.Errorf("ProviderRequestCompleted args mismatch: calls=%d provider=%q kind=%q",
+			providerCalls, gotProviderName, gotKind)
+	}
 
 	assertPanic(t, "RequestCompleted is not configured", func() {
 		(&inference.MockObserver{}).RequestCompleted("a", "p", "success", 0, usage)
@@ -486,6 +503,45 @@ func TestMockObserverForwardsAndPanicsWhenUnconfigured(t *testing.T) {
 	assertPanic(t, "FactPersistenceFailed is not configured", func() {
 		(&inference.MockObserver{}).FactPersistenceFailed("req-1", "att-1", "a", "p", "finalize", failure)
 	})
+	assertPanic(t, "ProviderRequestCompleted is not configured", func() {
+		(&inference.MockObserver{}).ProviderRequestCompleted("tokenhub", "")
+	})
+}
+
+func TestProviderRequestCompletedObservation(t *testing.T) {
+	cases := []struct {
+		name string
+		kind provider.ErrorKind
+	}{
+		{"success", ""},
+		{"http_4xx", provider.KindHTTP4xx},
+		{"http_429", provider.KindHTTP429},
+		{"http_5xx", provider.KindHTTP5xx},
+		{"timeout", provider.KindTimeout},
+		{"connection", provider.KindConnection},
+		{"canceled", provider.KindCanceled},
+		{"stream_interrupted", provider.KindStreamInterrupted},
+		{"unknown", provider.KindUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotProvider string
+			var gotKind provider.ErrorKind
+			calls := 0
+			mock := &inference.MockObserver{
+				ProviderRequestCompletedFunc: func(providerName string, kind provider.ErrorKind) {
+					calls++
+					gotProvider, gotKind = providerName, kind
+				},
+			}
+			var observer inference.Observer = mock
+			observer.ProviderRequestCompleted("tokenhub", tc.kind)
+			if calls != 1 || gotProvider != "tokenhub" || gotKind != tc.kind {
+				t.Fatalf("ProviderRequestCompleted = (calls=%d, provider=%q, kind=%q), want (1, tokenhub, %q)",
+					calls, gotProvider, gotKind, tc.kind)
+			}
+		})
+	}
 }
 
 func TestMockProviderResolverForwardsAndPanicsWhenUnconfigured(t *testing.T) {
@@ -512,10 +568,17 @@ func TestMockProviderResolverForwardsAndPanicsWhenUnconfigured(t *testing.T) {
 
 func TestProviderSideThroughInterfaces(t *testing.T) {
 	var observedStatus, failedRequestID, failedAttemptID, failedPhase string
+	var observedProvider string
+	var observedKind provider.ErrorKind
+	providerObservations := 0
 	observer := &observerStub{
 		completed: func(_, _, status string, _ time.Duration, _ facts.Usage) { observedStatus = status },
 		failed: func(requestID, attemptID, _, _, phase string, _ error) {
 			failedRequestID, failedAttemptID, failedPhase = requestID, attemptID, phase
+		},
+		providerRequestDone: func(providerName string, kind provider.ErrorKind) {
+			providerObservations++
+			observedProvider, observedKind = providerName, kind
 		},
 	}
 	resolver := &resolverStub{resolve: func(name string) (provider.Provider, bool) {
@@ -528,16 +591,20 @@ func TestProviderSideThroughInterfaces(t *testing.T) {
 	svc := &serviceStub{
 		complete: func(_ context.Context, req inference.Request) (inference.Response, error) {
 			if _, ok := resolver.Resolve("tokenhub"); !ok {
+				observer.ProviderRequestCompleted("tokenhub", provider.KindUnknown)
 				return inference.Response{}, &inference.Error{Code: inference.CodeUpstream}
 			}
+			observer.ProviderRequestCompleted("tokenhub", "")
 			return inference.Response{HTTPStatus: 200, Body: []byte("ok"), Usage: fixtureUsage(), Facts: fixtureFacts()}, nil
 		},
 		stream: func(_ context.Context, _ inference.Request, s inference.StreamSink) (inference.StreamOutcome, error) {
 			s.Start()
 			if _, err := s.Write([]byte("data: {}\n\n")); err != nil {
+				observer.ProviderRequestCompleted("tokenhub", provider.KindStreamInterrupted)
 				return inference.StreamOutcome{Started: true}, err
 			}
 			s.Flush()
+			observer.ProviderRequestCompleted("tokenhub", "")
 			observer.FactPersistenceFailed("req-1", "att-1", "alias-1", "tokenhub", "finalize", errors.New("db down"))
 			return inference.StreamOutcome{Started: true, Facts: fixtureFacts()}, nil
 		},
@@ -552,6 +619,10 @@ func TestProviderSideThroughInterfaces(t *testing.T) {
 	if observedStatus != "success" {
 		t.Errorf("observed status = %q, want success", observedStatus)
 	}
+	if providerObservations != 1 || observedProvider != "tokenhub" || observedKind != "" {
+		t.Errorf("complete provider observation = (calls=%d, provider=%q, kind=%q), want success",
+			providerObservations, observedProvider, observedKind)
+	}
 
 	req := fixtureRequest()
 	req.Stream = true
@@ -562,6 +633,10 @@ func TestProviderSideThroughInterfaces(t *testing.T) {
 	if failedRequestID != "req-1" || failedAttemptID != "att-1" || failedPhase != "finalize" {
 		t.Errorf("FactPersistenceFailed ids/phase = %q %q %q, want req-1 att-1 finalize",
 			failedRequestID, failedAttemptID, failedPhase)
+	}
+	if providerObservations != 2 || observedProvider != "tokenhub" || observedKind != "" {
+		t.Errorf("stream provider observation = (calls=%d, provider=%q, kind=%q), want success",
+			providerObservations, observedProvider, observedKind)
 	}
 }
 
@@ -629,7 +704,7 @@ func TestContractShape(t *testing.T) {
 		{"Service", reflect.TypeOf((*inference.Service)(nil)).Elem(), []string{"Complete", "Stream"}},
 		{"StreamSink", reflect.TypeOf((*inference.StreamSink)(nil)).Elem(), []string{"Start", "Write", "Flush"}},
 		{"ProviderResolver", reflect.TypeOf((*inference.ProviderResolver)(nil)).Elem(), []string{"Resolve"}},
-		{"Observer", reflect.TypeOf((*inference.Observer)(nil)).Elem(), []string{"RequestCompleted", "FactPersistenceFailed"}},
+		{"Observer", reflect.TypeOf((*inference.Observer)(nil)).Elem(), []string{"RequestCompleted", "FactPersistenceFailed", "ProviderRequestCompleted"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.typ.NumMethod(); got != len(tc.want) {
@@ -641,6 +716,16 @@ func TestContractShape(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	providerCompleted, ok := reflect.TypeOf((*inference.Observer)(nil)).Elem().MethodByName("ProviderRequestCompleted")
+	if !ok {
+		t.Fatal("Observer is missing ProviderRequestCompleted")
+	}
+	if providerCompleted.Type.NumIn() != 2 || providerCompleted.Type.NumOut() != 0 ||
+		providerCompleted.Type.In(0) != stringType ||
+		providerCompleted.Type.In(1) != reflect.TypeOf(provider.ErrorKind("")) {
+		t.Errorf("ProviderRequestCompleted signature = %s, want (string, provider.ErrorKind)", providerCompleted.Type)
 	}
 
 	codes := map[string]string{

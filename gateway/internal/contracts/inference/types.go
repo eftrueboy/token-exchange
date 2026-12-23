@@ -66,13 +66,20 @@ type ProviderResolver interface {
 	Resolve(name string) (provider.Provider, bool)
 }
 
-// Observer receives request-completion and fact-persistence-failure signals
-// without the inference module depending on Prometheus or structured logging.
-// FactPersistenceFailed carries requestID and attemptID so structured logs
-// remain traceable to the affected request and attempt.
+// Observer receives request-completion, fact-persistence-failure and
+// provider-request-completion signals without the inference module depending on
+// Prometheus or structured logging. FactPersistenceFailed carries requestID and
+// attemptID so structured logs remain traceable to the affected request and
+// attempt.
+//
+// ProviderRequestCompleted reports one upstream provider call for passive
+// health observation: kind is the empty string on success, or a
+// provider.ErrorKind value on failure. It never triggers failover,
+// circuit-breaker rejection or active probing.
 type Observer interface {
 	RequestCompleted(modelAlias, providerName, status string, duration time.Duration, usage facts.Usage)
 	FactPersistenceFailed(requestID, attemptID, modelAlias, providerName, phase string, err error)
+	ProviderRequestCompleted(providerName string, kind provider.ErrorKind)
 }
 
 // Service is the public inference orchestration contract. It reports

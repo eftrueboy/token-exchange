@@ -98,10 +98,11 @@ func TestTokenHubImplementsContract(t *testing.T) {
 	}
 }
 
-func TestTokenHubContractUpstreamErrorsArePlain(t *testing.T) {
+func TestTokenHubContractUpstreamErrorsAreStructured(t *testing.T) {
+	const secret = "upstream unavailable secret"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"error":"upstream unavailable"}`))
+		_, _ = w.Write([]byte(`{"error":"` + secret + `"}`))
 	}))
 	defer server.Close()
 
@@ -109,21 +110,38 @@ func TestTokenHubContractUpstreamErrorsArePlain(t *testing.T) {
 	c := caller{p: svc}
 	req := contractprovider.ChatRequest{Body: []byte(`{}`)}
 
-	resp, err := c.chat(context.Background(), req)
-	if resp != nil || err == nil || !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "upstream unavailable") {
-		t.Fatalf("contract ChatCompletions error = (%+v, %v), want plain 502 error", resp, err)
-	}
-	if errors.Unwrap(err) != nil {
-		t.Fatalf("contract ChatCompletions error %q wrapped a cause or sentinel", err)
+	assertContractHTTP5xx := func(t *testing.T, err error) {
+		t.Helper()
+		var pe *contractprovider.Error
+		if !errors.As(err, &pe) {
+			t.Fatalf("error = %v, want *contractprovider.Error", err)
+		}
+		if pe.Provider != "tokenhub" || pe.Kind != contractprovider.KindHTTP5xx ||
+			pe.HTTPStatus != http.StatusBadGateway || pe.RetryAfter != 0 {
+			t.Fatalf("structured error = %+v, want tokenhub/http_5xx/502", pe)
+		}
+		if !contractprovider.IsKind(err, contractprovider.KindHTTP5xx) {
+			t.Fatalf("IsKind(http_5xx) = false for %v", err)
+		}
+		if pe.Cause == nil || !errors.Is(err, pe.Cause) || errors.Unwrap(err) != pe.Cause {
+			t.Fatalf("error = %v, want sanitized Cause preserved via errors.Is/Unwrap", err)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(pe.Cause.Error(), secret) {
+			t.Fatalf("error = %q, Cause = %q, must not expose upstream body", err, pe.Cause)
+		}
 	}
 
+	resp, err := c.chat(context.Background(), req)
+	if resp != nil {
+		t.Fatalf("response = %#v, want nil", resp)
+	}
+	assertContractHTTP5xx(t, err)
+
 	stream, err := c.stream(context.Background(), req)
-	if stream != nil || err == nil || !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "upstream unavailable") {
-		t.Fatalf("contract ChatCompletionsStream error = (%v, %v), want plain 502 error", stream, err)
+	if stream != nil {
+		t.Fatalf("stream = %#v, want nil", stream)
 	}
-	if errors.Unwrap(err) != nil {
-		t.Fatalf("contract ChatCompletionsStream error %q wrapped a cause or sentinel", err)
-	}
+	assertContractHTTP5xx(t, err)
 }
 
 func TestMockProviderSubstitutableWithTokenHub(t *testing.T) {

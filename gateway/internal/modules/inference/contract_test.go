@@ -91,15 +91,16 @@ type contractFailedCall struct {
 }
 
 type contractDeps struct {
-	routing   *contractrouting.MockService
-	resolver  *contractinference.MockProviderResolver
-	facts     *contractfacts.MockService
-	observer  *contractinference.MockObserver
-	provider  *contractprovider.MockProvider
-	completed []string
-	failed    []contractFailedCall
-	results   []contractfacts.Result
-	reqs      []contractfacts.Request
+	routing        *contractrouting.MockService
+	resolver       *contractinference.MockProviderResolver
+	facts          *contractfacts.MockService
+	observer       *contractinference.MockObserver
+	provider       *contractprovider.MockProvider
+	completed      []string
+	failed         []contractFailedCall
+	providerHealth []contractprovider.ErrorKind
+	results        []contractfacts.Result
+	reqs           []contractfacts.Request
 }
 
 func newContractDeps() *contractDeps {
@@ -140,6 +141,9 @@ func newContractDeps() *contractDeps {
 		FactPersistenceFailedFunc: func(requestID, attemptID, _, _, phase string, _ error) {
 			d.failed = append(d.failed, contractFailedCall{requestID, attemptID, phase})
 		},
+		ProviderRequestCompletedFunc: func(_ string, kind contractprovider.ErrorKind) {
+			d.providerHealth = append(d.providerHealth, kind)
+		},
 	}
 	return d
 }
@@ -175,8 +179,10 @@ func TestRealProviderCompleteThroughContract(t *testing.T) {
 	if len(d.results) != 1 || d.results[0].Status != "success" || d.results[0].HTTPStatus != 200 {
 		t.Fatalf("finalized results = %+v", d.results)
 	}
-	if !reflect.DeepEqual(d.completed, []string{"success"}) || len(d.failed) != 0 {
-		t.Fatalf("observer calls completed=%v failed=%v", d.completed, d.failed)
+	if !reflect.DeepEqual(d.completed, []string{"success"}) || len(d.failed) != 0 ||
+		!reflect.DeepEqual(d.providerHealth, []contractprovider.ErrorKind{""}) {
+		t.Fatalf("observer calls completed=%v failed=%v providerHealth=%v",
+			d.completed, d.failed, d.providerHealth)
 	}
 
 	// Upstream error: unknown usage, error/502 facts, upstream code even when
@@ -202,8 +208,10 @@ func TestRealProviderCompleteThroughContract(t *testing.T) {
 		t.Fatalf("upstream error facts = %+v", got)
 	}
 	if !reflect.DeepEqual(d.completed, []string{"success", "error"}) || len(d.failed) != 1 ||
-		d.failed[0].phase != "non_stream" {
-		t.Fatalf("observer calls completed=%v failed=%v", d.completed, d.failed)
+		d.failed[0].phase != "non_stream" ||
+		!reflect.DeepEqual(d.providerHealth, []contractprovider.ErrorKind{"", contractprovider.KindUnknown}) {
+		t.Fatalf("observer calls completed=%v failed=%v providerHealth=%v",
+			d.completed, d.failed, d.providerHealth)
 	}
 	if last := d.reqs[len(d.reqs)-1]; d.failed[0].requestID != last.RequestID ||
 		d.failed[0].attemptID != last.AttemptID || d.failed[0].requestID == "" ||

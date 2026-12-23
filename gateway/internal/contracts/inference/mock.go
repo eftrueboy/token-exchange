@@ -37,8 +37,9 @@ func (m *MockService) Stream(ctx context.Context, req Request, sink StreamSink) 
 // MockObserver is the standard mock of Observer. Its methods have no error
 // return, so unconfigured calls panic explicitly.
 type MockObserver struct {
-	RequestCompletedFunc      func(modelAlias, providerName, status string, duration time.Duration, usage facts.Usage)
-	FactPersistenceFailedFunc func(requestID, attemptID, modelAlias, providerName, phase string, err error)
+	RequestCompletedFunc         func(modelAlias, providerName, status string, duration time.Duration, usage facts.Usage)
+	FactPersistenceFailedFunc    func(requestID, attemptID, modelAlias, providerName, phase string, err error)
+	ProviderRequestCompletedFunc func(providerName string, kind provider.ErrorKind)
 }
 
 // RequestCompleted implements Observer.
@@ -55,6 +56,14 @@ func (m *MockObserver) FactPersistenceFailed(requestID, attemptID, modelAlias, p
 		panic("FactPersistenceFailed is not configured")
 	}
 	m.FactPersistenceFailedFunc(requestID, attemptID, modelAlias, providerName, phase, err)
+}
+
+// ProviderRequestCompleted implements Observer.
+func (m *MockObserver) ProviderRequestCompleted(providerName string, kind provider.ErrorKind) {
+	if m.ProviderRequestCompletedFunc == nil {
+		panic("ProviderRequestCompleted is not configured")
+	}
+	m.ProviderRequestCompletedFunc(providerName, kind)
 }
 
 // MockProviderResolver is the standard mock of ProviderResolver. Resolve has

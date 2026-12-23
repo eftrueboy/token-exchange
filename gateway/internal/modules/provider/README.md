@@ -14,7 +14,7 @@
 - 通过类型别名 `ChatRequest`、`ChatResponse`、`Provider` 暴露公共契约类型。
 - 提供并发安全的具名 Provider 注册表 `Registry`，实现 `contractinference.ProviderResolver`，供后续多 Provider 路由按名称解析。
 
-不负责：模型别名解析、鉴权、限流、重试、错误分类、HTTP 错误映射（仍由调用方按现状将流式调用错误映射为 502）、数据库迁移、集成装配、Provider 选择策略。
+不负责：模型别名解析、鉴权、限流、重试、健康跟踪/熔断/Failover、HTTP 错误映射与 502 脱敏文案（仍由调用方按现状将上游失败映射为 502）、数据库迁移、集成装配、Provider 选择策略。
 
 ## 2. 公开接口与依赖
 
@@ -46,12 +46,12 @@
 | 流式请求头 | 在上述请求头基础上增加 `Accept: text/event-stream` |
 | 非流式日志 | 保留 `log.Printf("upstream url=%s body=%s", url, string(req.Body))`；流式调用无此日志 |
 | 非流式 `< 400` | 读取完整响应体（defer 关闭），返回 `ChatResponse{Body: 原始字节, HTTPStatus: 状态码}` |
-| 非流式 `>= 400` | 读取完整响应体后关闭，返回普通 error：`upstream status <code>: <body>` |
-| 流式 `< 400` | 直接返回 `resp.Body`（原始 `io.ReadCloser`），由调用方关闭并逐行读取 SSE |
-| 流式 `>= 400` | 读取并关闭响应体后返回普通 error：`upstream status <code>: <body>` |
-| 传输/上下文错误 | `http.Client.Do` 或 `io.ReadAll` 的错误原样返回，不包装、不分类 |
+| 非流式 `>= 400` | 排空并关闭响应体，返回 `*contractprovider.Error`：`429` 为 `http_429`（解析 `Retry-After` 秒数或 HTTP 日期，非法/过期/溢出为 0），其余 4xx 为 `http_4xx`，5xx 为 `http_5xx`，`HTTPStatus` 为上游状态码；`Cause` 为脱敏错误（`upstream status <code>`），绝不回显上游响应正文 |
+| 流式 `< 400` | 直接返回 `resp.Body`（原始 `io.ReadCloser`，不包装），由调用方关闭并逐行读取 SSE；返回流后的读取错误仍由调用方（inference）分类 |
+| 流式 `>= 400` | 排空并关闭响应体后返回与非流式相同的 `*contractprovider.Error` 分类与脱敏规则 |
+| 传输/上下文错误 | `http.Client.Do`、`http.NewRequestWithContext` 与非流式 `io.ReadAll` 失败均分类为 `*contractprovider.Error`：`context.Canceled` → `canceled`，`context.DeadlineExceeded`/`net.Error.Timeout()` → `timeout`，拨号/DNS/TLS/重置/提前 EOF → `connection`，其余 → `unknown`；`HTTPStatus=0`，`Cause` 保留底层错误（剥离 `url.Error` 外层以避免 URL 外泄）并通过 `Unwrap` 支持 `errors.Is` / `errors.As` |
 
-不新增错误哨兵、超时参数或 SSE 抽象；不修改请求体与响应体的原始字节语义；不改变 HTTP Schema、数据库结构与上游请求行为。
+不新增错误哨兵、超时参数或 SSE 抽象；不修改请求体与响应体的原始字节语义；不改变 HTTP Schema、数据库结构与上游请求行为；不实现健康跟踪、熔断或 Failover。
 
 ## 4. Registry（并发安全注册表）
 
@@ -122,8 +122,8 @@ inferenceSvc := inference.NewService(routingSvc, resolver, factsSvc, observer)
 
 模块内测试文件：
 
-- `tokenhub_test.go`（httptest + 自定义 `RoundTripper` 单元测试，15 个测试）：原有 9 个 `TokenHub` 测试全部保留；新增 `NewOpenAICompatible` 自定义名称与客户端配置（含 `baseURL` 首尾空白与尾部斜杠清理、大写 scheme）、`NewOpenAICompatible` 无效配置（空/空白 name、空/纯空白/全斜杠/空白加斜杠 baseURL，含 7 个子测试）、`NewOpenAICompatible` 非法 URL（`http://`、`https://`、`http://///`、`not-a-url`、纯路径、`ftp://`、格式错误、非法端口，含 8 个子测试）、自定义名称 HTTP/SSE 请求头/状态码/日志（非流式记录、流式不记录）、自定义名称上游 `>= 400` 普通 error 与 Body 关闭、`TokenHub` 与 `OpenAICompatible` 别名兼容（含 `NewTokenHub` 不校验 URL 的兼容断言）。
-- `contract_test.go`（真实提供方契约测试，4 个测试）：原有 3 个 `TokenHub` 契约测试全部保留；新增自定义名称 `OpenAICompatible` 经 `contractprovider.Provider` 与 `Registry` / `ProviderResolver` 的非流式与流式契约测试，并补充编译期 `NewOpenAICompatible` 与别名断言。
+- `tokenhub_test.go`（httptest + 自定义 `RoundTripper` 单元测试）：原有构造/请求头/日志/别名兼容断言保留；上游与传输错误断言改为结构化分类与 `errors.Is` Cause；补 4xx/429/5xx 分类、429 `Retry-After`（秒数/HTTP 日期/非法与过期/溢出）、传输错误（取消/超时/连接/未知/URL 脱敏）、非流式 Body 读失败分类、响应正文脱敏，以及流式返回后原始 `ReadCloser` 不包装的断言。
+- `contract_test.go`（真实提供方契约测试）：原有契约形状与替换性断言保留；上游错误断言改为经 `contractprovider.Provider` 接口获取 `*contractprovider.Error`、`IsKind`、`HTTPStatus` 与 `errors.Is` Cause，并断言不回显上游正文。
 - `registry_test.go`（注册表单元与并发测试，8 个测试，未修改）：编译期 `ProviderResolver` 断言、空注册表、空 name/nil/重复注册拒绝且不覆盖、Names 升序与快照隔离、经 `contractinference.ProviderResolver` 调用真实 `TokenHub`、零值可用、32 写 × 16 读并发注册/解析/快照、32 协程竞争同一 name 仅一次成功。
 
 模块窗口执行：
@@ -140,7 +140,7 @@ go -C gateway vet ./...
 结果：
 
 - `gofmt -l`：无输出（已格式化）。
-- `go -C gateway test -v ./internal/modules/provider/...`：PASS，27 个顶层测试全部通过（原有 20 个 + 新增 7 个），无失败或跳过。
+- `go -C gateway test -v ./internal/modules/provider/...`：PASS，35 个顶层测试（含 2 个默认跳过的 `PROVIDER_REAL_UPSTREAM=1` 门控测试），无失败。
 - `go -C gateway test ./...`：PASS，退出码 0，所有包测试通过。
 - `go -C gateway vet ./...`：PASS，退出码 0。
 - `-race` 测试未执行：`go -C gateway test -race` 报 `-race requires cgo`，开启 `CGO_ENABLED=1` 后报 `cgo: C compiler "gcc" not found`；环境缺少 C 编译器，并发安全性由 `sync.RWMutex` 与并发测试覆盖，但未获得竞态检测器验证。
