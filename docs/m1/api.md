@@ -8,7 +8,7 @@
 - 服务默认端口：`8080`；Compose 映射到宿主机 `18090`。
 - JSON 请求和响应使用 UTF-8。
 - 用户推理接口使用 `Authorization: Bearer <API Key>`。
-- Admin 接口当前使用 `X-Admin-Token: <Admin Token>`。
+- Admin 接口使用 `POST /admin/login` 签发的短期会话 Cookie（`tx_admin_session`，HttpOnly、SameSite=Lax、生产默认 Secure），不再使用 `X-Admin-Token` 请求头。
 - 当前没有平台 `request_id` 响应头；非流式响应中的上游 `id` 被原样透传。
 - 当前没有统一的错误码字段，也没有统一的请求追踪 ID。
 
@@ -75,10 +75,13 @@ Content-Type: application/json
 
 ## 3. Admin 接口
 
-所有接口当前都经过 `X-Admin-Token` 校验。
+所有管理接口均校验 `tx_admin_session` 会话 Cookie；缺失、过期或伪造返回 401。
 
 | 方法 | 路径 | 查询参数 | 说明 |
 |---|---|---|---|
+| POST | `/admin/login` | 无 | JSON `{"token":"<ADMIN_TOKEN>"}`，成功后下发短期会话 Cookie |
+| POST | `/admin/logout` | 无 | 注销当前会话并清除 Cookie |
+| GET | `/admin/session` | 无 | 检查当前会话是否有效 |
 | GET | `/admin/overview` | 无 | 请求、延迟、Token、Usage 来源、模型和 Provider 数量 |
 | GET | `/admin/timeseries` | `hours=24`，有效范围 1～168 | 按小时聚合请求数、错误数和平均延迟 |
 | GET | `/admin/requests` | `limit=20`，有效范围 1～200 | 最近请求日志 |
@@ -227,4 +230,4 @@ Base URL 和 Key 配置状态按 `PROVIDERS_JSON` 中的具名 Provider 填充�
 - Admin 查询缺少服务端分页、筛选和稳定排序。
 - 空列表返回 `null` 与 `[]` 不一致。
 - 原始 Usage 的字段类型和非负整数约束尚未统一。
-- 管理端鉴权方案属于 D-08，未确认前不得擅自替换。
+- 管理端会话仅保存在单实例进程内存中，多实例部署需要共享会话存储方案。

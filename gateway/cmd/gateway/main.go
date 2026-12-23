@@ -117,7 +117,11 @@ func main() {
 	defer closeRateLimiter()
 
 	factsSvc := facts.NewService(st)
-	authSvc := authmodule.NewService(authmodule.NewPostgresRepository(st.DB()))
+	var blockedKeyHashes []string
+	if !cfg.AllowDemoCredentials {
+		blockedKeyHashes = append(blockedKeyHashes, config.DemoAPIKeyHash)
+	}
+	authSvc := authmodule.NewService(authmodule.NewPostgresRepository(st.DB()), blockedKeyHashes...)
 	routingSvc := routingmodule.NewService(routingmodule.NewPostgresRepository(st.DB()))
 	inferenceSvc := inference.NewService(routingSvc, resolver, factsSvc, observer)
 

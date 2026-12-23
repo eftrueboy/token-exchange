@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { Spin } from 'antd'
 import { useAdminAuth } from './auth/AdminAuthContext'
 import AdminLogin from './pages/AdminLogin'
 import AdminLayout from './layouts/AdminLayout'
@@ -10,7 +11,21 @@ import UsagePage from './pages/UsagePage'
 import ModelsPage from './pages/ModelsPage'
 
 function RequireAuth({ children }: { children: ReactNode }) {
-    const { isAuthenticated } = useAdminAuth()
+    const { isAuthenticated, isLoading } = useAdminAuth()
+    if (isLoading) {
+        return (
+            <div
+                style={{
+                    minHeight: '100vh',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                }}
+            >
+                <Spin size="large" />
+            </div>
+        )
+    }
     if (!isAuthenticated) return <Navigate to="/login" replace />
     return <>{children}</>
 }

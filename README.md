@@ -182,16 +182,16 @@ npm run lint
 - `GET /admin/models`：模型别名和价格。
 - `GET /admin/providers`：Provider 信息。
 
-Admin API 当前使用 `X-Admin-Token` 请求头。完整现状契约见 `docs/m1/api.md`。
+Admin API 使用 `POST /admin/login` 建立的短期会话（`tx_admin_session` HttpOnly Cookie，默认 15 分钟），登出调用 `POST /admin/logout`。完整现状契约见 `docs/m1/api.md`。
 
 ## 11. 安全提醒
 
 当前版本不适合直接暴露到公网：
 
-- 管理员 Token 使用静态共享值，并保存在浏览器 `localStorage`。
+- 管理员口令仍是共享静态值（仅用于登录换取短期会话，不持久化在浏览器）；生产须设置至少 16 字符的强 `ADMIN_TOKEN`。
+- `APP_ENV=production` 会拒绝弱默认口令并禁用迁移种子中的演示 Key；演示凭据仅适用于可丢弃开发环境。
 - `/metrics` 未鉴权。
 - 网关端口当前绑定宿主机所有网卡。
-- 演示 Key 和默认弱口令存在。
 - 请求体默认上限为 1 MiB，可通过 `MAX_REQUEST_BODY_BYTES` 配置；Redis RPM 限流默认每 API Key 60 次/分钟，可通过 `RATE_LIMIT_RPM` 调整。
 - 完整上游请求体可能被写入日志。
 

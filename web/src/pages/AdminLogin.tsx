@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Card, Form, Input, Button, Typography, Alert, message } from 'antd'
 import { LockOutlined, SafetyOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
-import { checkAdminToken } from '../api/admin'
+import { ApiError } from '../api/client'
 import { useAdminAuth } from '../auth/AdminAuthContext'
 
 export default function AdminLogin() {
@@ -15,16 +15,15 @@ export default function AdminLogin() {
         setLoading(true)
         setError(null)
         try {
-            const ok = await checkAdminToken(values.token)
-            if (!ok) {
-                setError('Admin Token 无效，请检查后重试')
-                return
-            }
-            login(values.token)
+            await login(values.token)
             message.success('登录成功')
             navigate('/dashboard', { replace: true })
-        } catch {
-            setError('无法连接网关，请确认 gateway 已启动')
+        } catch (e) {
+            setError(
+                e instanceof ApiError && e.status === 401
+                    ? 'Admin Token 无效，请检查后重试'
+                    : '无法连接网关，请确认 gateway 已启动',
+            )
         } finally {
             setLoading(false)
         }
@@ -58,7 +57,7 @@ export default function AdminLogin() {
                     >
                         <Input.Password
                             prefix={<SafetyOutlined />}
-                            placeholder="例如：change-me"
+                            placeholder="请输入管理员令牌（ADMIN_TOKEN）"
                             size="large"
                         />
                     </Form.Item>

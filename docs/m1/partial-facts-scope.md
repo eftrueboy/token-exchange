@@ -33,7 +33,7 @@
 | 单实例 advisory lock、HA、fencing、Failover | 延后 |
 | 客户端 Idempotency-Key 与响应重放 | 延后 |
 | Usage 完整性状态、估算值和归一化 Token 列 | 延后；当前 `usage_source=actual` 可能表示完整或部分 Token |
-| 管理端鉴权与演示凭据整改 | 延后 |
+| 完整 R2 事实模型与生产迁移执行 | 延后；D-05/D-08 凭据与会话门禁已按独立决策实施 |
 
 完整简化 R2 设计仍为 `Blocked by Review v4`。本文件只授权上述部分事实链路，不代表完整设计已通过或 M1 已验收。
 

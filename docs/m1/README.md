@@ -42,12 +42,12 @@ M1 尚未完成验收。主要阻塞项：
 
 - 第一阶段非流式事实闭环已实现且真实 PostgreSQL 集成测试通过，但生产迁移预检与演练未完成，暂不具备上线条件；范围见 `partial-facts-scope.md`。
 - 流式事实闭环（零迁移方案）已按 `streaming-facts-design.md` 第 10 节确认决策集成：首包前失败、取消、上游断开/读失败、写失败均落库为 `error` 并区分 `error_code`，成功才记 `success`；复用 `facts.Service.FinalizeStream` 的同事务幂等与 10 秒脱离取消上下文。流式单元/HTTP 测试已通过；真实 PostgreSQL、并发与故障注入仍由主控统一验收，未通过前不得上线。
-- 请求日志与 Usage 已由 `facts.Service` 同事务写入并依赖迁移 004 唯一索引保证幂等；生产迁移预检与演练仍未完成。
+- 请求日志与 Usage 已由 `facts.Service` 同事务写入并依赖迁移 004 唯一索引保证幂等；预检 SQL 与临时 schema 演练已通过，生产数据库迁移仍未执行。
 - 单 Provider，未实现真正的多 Provider 路由。
-- Redis API Key RPM 限流已实现，真实 Redis/多实例验收仍待执行。
+- Redis API Key RPM 限流已实现，真实 Redis 与多实例共享验收已通过，故障注入仍待执行。
 - 超时、重试、健康状态和 Failover 不完整。
 - 自动化测试覆盖不足，前端测试仍缺失；事实链路和 Admin 查询已有真实 PostgreSQL 集成测试，Docker 迁移已在 WSL 完成基础验证。
-- 管理端凭据和演示 Key 存在安全风险。
+- 管理端已改为短期会话 + HttpOnly Cookie；生产须显式设置强 `ADMIN_TOKEN`，演示 Key 仅开发环境可用，真实生产部署验收仍未执行。
 
 ## 4. 相关代码
 

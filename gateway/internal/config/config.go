@@ -19,7 +19,32 @@ const (
 	DefaultRateLimitRPM = 60
 	// DefaultRateLimitTimeout bounds each Redis rate-limit check.
 	DefaultRateLimitTimeout = 50 * time.Millisecond
+	// EnvironmentDevelopment enables local demo defaults.
+	EnvironmentDevelopment = "development"
+	// EnvironmentProduction enforces strong credentials and disables demo keys.
+	EnvironmentProduction = "production"
+	// DefaultAdminSessionTTL bounds the lifetime of an admin session cookie.
+	DefaultAdminSessionTTL = 15 * time.Minute
+	// DemoAPIKeyHash is the SHA-256 hex hash of the demo key seeded by
+	// migrations/002_api_keys.sql. It is blocked when demo credentials are off.
+	DemoAPIKeyHash = "021a8aa1ce2f5a0ab7b5d5c8583521f99f3121e4149dc31e71dbb38ef6a2944e"
 )
+
+var weakAdminTokens = map[string]struct{}{
+	"change-me":        {},
+	"changeme":         {},
+	"change-me-please": {},
+	"admin":            {},
+	"admin123":         {},
+	"admin1234567890":  {},
+	"password":         {},
+	"password123456":   {},
+	"secret":           {},
+	"token":            {},
+	"test-admin-token": {},
+	"123456":           {},
+	"1234567890123456": {},
+}
 
 // ProviderConfig describes one OpenAI-compatible upstream provider registered
 // at gateway startup.
@@ -30,21 +55,25 @@ type ProviderConfig struct {
 }
 
 type Config struct {
-	Port             string
-	DatabaseURL      string
-	ProviderABaseURL string
-	ProviderAAPIKey  string
-	ProviderAModel   string
-	DemoTenantID     string
-	DemoUserID       string
-	DemoAPIKeyID        string
-	AdminToken          string
-	MaxRequestBodyBytes int64
-	Providers           []ProviderConfig
-	RedisAddr           string
-	RedisPassword       string
-	RateLimitRPM        int
-	RateLimitTimeout    time.Duration
+	Port                 string
+	DatabaseURL          string
+	ProviderABaseURL     string
+	ProviderAAPIKey      string
+	ProviderAModel       string
+	DemoTenantID         string
+	DemoUserID           string
+	DemoAPIKeyID         string
+	AdminToken           string
+	Environment          string
+	AllowDemoCredentials bool
+	AdminSessionTTL      time.Duration
+	AdminCookieSecure    bool
+	MaxRequestBodyBytes  int64
+	Providers            []ProviderConfig
+	RedisAddr            string
+	RedisPassword        string
+	RateLimitRPM         int
+	RateLimitTimeout     time.Duration
 }
 
 // Load reads configuration from environment variables. PROVIDERS_JSON must be
@@ -53,21 +82,49 @@ type Config struct {
 // from PROVIDER_A_BASE_URL when configured. ProviderA fields are always kept
 // for the existing Admin runtime enrichment.
 func Load() (Config, error) {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	if env == "" {
+		env = EnvironmentDevelopment
+	}
+	if env != EnvironmentDevelopment && env != EnvironmentProduction {
+		return Config{}, fmt.Errorf("invalid APP_ENV %q: must be development or production", env)
+	}
+
+	adminToken := getenv("ADMIN_TOKEN", "change-me")
+	if env == EnvironmentProduction {
+		if err := validateProductionAdminToken(adminToken); err != nil {
+			return Config{}, err
+		}
+	}
+
+	sessionTTL, err := parseAdminSessionTTL(os.Getenv("ADMIN_SESSION_TTL"))
+	if err != nil {
+		return Config{}, err
+	}
+	cookieSecure, err := parseBool("ADMIN_COOKIE_SECURE", os.Getenv("ADMIN_COOKIE_SECURE"), env == EnvironmentProduction)
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
-		Port:                getenv("GATEWAY_PORT", "8080"),
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		ProviderABaseURL:    os.Getenv("PROVIDER_A_BASE_URL"),
-		ProviderAAPIKey:     os.Getenv("PROVIDER_A_API_KEY"),
-		ProviderAModel:      os.Getenv("PROVIDER_A_MODEL"),
-		DemoTenantID:        getenv("DEMO_TENANT_ID", "tenant_demo"),
-		DemoUserID:          getenv("DEMO_USER_ID", "user_demo"),
-		DemoAPIKeyID:        getenv("DEMO_API_KEY_ID", "key_demo"),
-		AdminToken:          getenv("ADMIN_TOKEN", "change-me"),
-		MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
-		RedisAddr:           getenv("REDIS_ADDR", DefaultRedisAddr),
-		RedisPassword:       os.Getenv("REDIS_PASSWORD"),
-		RateLimitRPM:        DefaultRateLimitRPM,
-		RateLimitTimeout:    DefaultRateLimitTimeout,
+		Port:                 getenv("GATEWAY_PORT", "8080"),
+		DatabaseURL:          os.Getenv("DATABASE_URL"),
+		ProviderABaseURL:     os.Getenv("PROVIDER_A_BASE_URL"),
+		ProviderAAPIKey:      os.Getenv("PROVIDER_A_API_KEY"),
+		ProviderAModel:       os.Getenv("PROVIDER_A_MODEL"),
+		DemoTenantID:         getenv("DEMO_TENANT_ID", "tenant_demo"),
+		DemoUserID:           getenv("DEMO_USER_ID", "user_demo"),
+		DemoAPIKeyID:         getenv("DEMO_API_KEY_ID", "key_demo"),
+		AdminToken:           adminToken,
+		Environment:          env,
+		AllowDemoCredentials: env != EnvironmentProduction,
+		AdminSessionTTL:      sessionTTL,
+		AdminCookieSecure:    cookieSecure,
+		MaxRequestBodyBytes:  DefaultMaxRequestBodyBytes,
+		RedisAddr:            getenv("REDIS_ADDR", DefaultRedisAddr),
+		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
+		RateLimitRPM:         DefaultRateLimitRPM,
+		RateLimitTimeout:     DefaultRateLimitTimeout,
 	}
 
 	maxBody, err := parseMaxRequestBodyBytes(os.Getenv("MAX_REQUEST_BODY_BYTES"))
@@ -218,4 +275,41 @@ func getenv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// validateProductionAdminToken rejects empty, short and known weak defaults
+// without ever echoing the token value in an error message.
+func validateProductionAdminToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) < 16 {
+		return fmt.Errorf("invalid ADMIN_TOKEN in production: must be explicitly set and at least 16 characters")
+	}
+	if _, weak := weakAdminTokens[strings.ToLower(trimmed)]; weak {
+		return fmt.Errorf("invalid ADMIN_TOKEN in production: weak default values are rejected")
+	}
+	return nil
+}
+
+func parseAdminSessionTTL(raw string) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return DefaultAdminSessionTTL, nil
+	}
+	value, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || value <= 0 || value > 24*time.Hour {
+		return 0, fmt.Errorf("invalid ADMIN_SESSION_TTL %q: must be a positive duration up to 24h such as 15m", raw)
+	}
+	return value, nil
+}
+
+func parseBool(name, raw string, def bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return def, nil
+	case "1", "t", "true", "yes", "on":
+		return true, nil
+	case "0", "f", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid %s %q: must be a boolean", name, raw)
+	}
 }

@@ -1,30 +1,55 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react'
-import { getAdminToken, setAdminToken as saveToken, clearAdminToken } from '../api/client'
+import {
+    createContext,
+    useContext,
+    useState,
+    useEffect,
+    useCallback,
+    type ReactNode,
+} from 'react'
+import { adminLogin, adminLogout, checkAdminSession } from '../api/client'
 
 interface AuthContextValue {
-    token: string | null
     isAuthenticated: boolean
-    login: (token: string) => void
-    logout: () => void
+    isLoading: boolean
+    login: (token: string) => Promise<void>
+    logout: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AdminAuthProvider({ children }: { children: ReactNode }) {
-    const [token, setToken] = useState<string | null>(() => getAdminToken())
+    const [isAuthenticated, setIsAuthenticated] = useState(false)
+    const [isLoading, setIsLoading] = useState(true)
 
-    const login = useCallback((newToken: string) => {
-        saveToken(newToken)
-        setToken(newToken)
+    useEffect(() => {
+        let active = true
+        checkAdminSession()
+            .then((ok) => {
+                if (active) setIsAuthenticated(ok)
+            })
+            .finally(() => {
+                if (active) setIsLoading(false)
+            })
+        return () => {
+            active = false
+        }
     }, [])
 
-    const logout = useCallback(() => {
-        clearAdminToken()
-        setToken(null)
+    const login = useCallback(async (token: string) => {
+        await adminLogin(token)
+        setIsAuthenticated(true)
+    }, [])
+
+    const logout = useCallback(async () => {
+        try {
+            await adminLogout()
+        } finally {
+            setIsAuthenticated(false)
+        }
     }, [])
 
     return (
-        <AuthContext.Provider value={{ token, isAuthenticated: !!token, login, logout }}>
+        <AuthContext.Provider value={{ isAuthenticated, isLoading, login, logout }}>
             {children}
         </AuthContext.Provider>
     )

@@ -19,11 +19,11 @@ import (
 // Compile-time checks that the real provider and its repository satisfy the
 // public contract and expected constructor shapes.
 var (
-	_ contractauth.Service                                  = authmodule.NewService(nil)
-	_ authmodule.Repository                                 = (*authmodule.PostgresRepository)(nil)
-	_ contractauth.Service                                  = (*contractauth.MockService)(nil)
-	_ func(authmodule.Repository) contractauth.Service      = authmodule.NewService
-	_ func(database.Querier) *authmodule.PostgresRepository = authmodule.NewPostgresRepository
+	_ contractauth.Service                                        = authmodule.NewService(nil)
+	_ authmodule.Repository                                       = (*authmodule.PostgresRepository)(nil)
+	_ contractauth.Service                                        = (*contractauth.MockService)(nil)
+	_ func(authmodule.Repository, ...string) contractauth.Service = authmodule.NewService
+	_ func(database.Querier) *authmodule.PostgresRepository       = authmodule.NewPostgresRepository
 )
 
 type stubRepository struct {

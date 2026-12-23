@@ -13,9 +13,20 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	appconfig "token-exchange/gateway/internal/config"
 	contractauth "token-exchange/gateway/internal/contracts/auth"
 	authmodule "token-exchange/gateway/internal/modules/auth"
 )
+
+func TestProductionBlocksSeededDemoKeyPostgres(t *testing.T) {
+	_, pool := newTestProvider(t)
+	svc := authmodule.NewService(authmodule.NewPostgresRepository(pool), appconfig.DemoAPIKeyHash)
+
+	_, err := svc.Authenticate(context.Background(), "sk-demo-123456")
+	if !errors.Is(err, contractauth.ErrInvalidCredentials) {
+		t.Fatalf("demo key error = %v, want ErrInvalidCredentials", err)
+	}
+}
 
 func TestAuthenticatePostgres(t *testing.T) {
 	svc, pool := newTestProvider(t)

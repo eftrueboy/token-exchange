@@ -10,6 +10,15 @@ import (
 func clearProviderEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
+		"APP_ENV",
+		"ADMIN_TOKEN",
+		"ADMIN_SESSION_TTL",
+		"ADMIN_COOKIE_SECURE",
+		"GATEWAY_PORT",
+		"DATABASE_URL",
+		"DEMO_TENANT_ID",
+		"DEMO_USER_ID",
+		"DEMO_API_KEY_ID",
 		"PROVIDERS_JSON",
 		"PROVIDER_A_BASE_URL",
 		"PROVIDER_A_API_KEY",
@@ -318,6 +327,213 @@ func TestLoadRateLimitInvalid(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantSubstr) {
 				t.Fatalf("Load() error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestLoadDevelopmentAllowsDemoDefaults(t *testing.T) {
+	for _, appEnv := range []string{"", "development", " DEVELOPMENT "} {
+		t.Run("APP_ENV="+appEnv, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("APP_ENV", appEnv)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Environment != EnvironmentDevelopment {
+				t.Fatalf("Environment = %q, want %q", cfg.Environment, EnvironmentDevelopment)
+			}
+			if !cfg.AllowDemoCredentials {
+				t.Fatal("AllowDemoCredentials = false, want true in development")
+			}
+			if cfg.AdminToken != "change-me" {
+				t.Fatalf("AdminToken = %q, want %q", cfg.AdminToken, "change-me")
+			}
+			if cfg.AdminCookieSecure {
+				t.Fatal("AdminCookieSecure = true, want false by default in development")
+			}
+			if cfg.AdminSessionTTL != DefaultAdminSessionTTL {
+				t.Fatalf("AdminSessionTTL = %v, want %v", cfg.AdminSessionTTL, DefaultAdminSessionTTL)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidAppEnv(t *testing.T) {
+	for _, appEnv := range []string{"staging", "prod", "test", "developmentx"} {
+		t.Run(appEnv, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("APP_ENV", appEnv)
+			t.Setenv("ADMIN_TOKEN", "strong-production-token-9f2c7a1b")
+
+			cfg, err := Load()
+			if err == nil {
+				t.Fatalf("Load() = %+v, nil; want error", cfg)
+			}
+			if !strings.Contains(err.Error(), "APP_ENV") {
+				t.Fatalf("Load() error = %q, want APP_ENV", err.Error())
+			}
+		})
+	}
+}
+
+func TestLoadProductionAdminToken(t *testing.T) {
+	const strongToken = "prod-admin-token-9f2c7a1b4e"
+	cases := []struct {
+		name       string
+		token      string
+		wantSubstr string
+	}{
+		{name: "missing", token: "", wantSubstr: "at least 16 characters"},
+		{name: "default change-me", token: "change-me", wantSubstr: "at least 16 characters"},
+		{name: "short", token: "short", wantSubstr: "at least 16 characters"},
+		{name: "fifteen chars", token: "123456789012345", wantSubstr: "at least 16 characters"},
+		{name: "padded short", token: "  short  ", wantSubstr: "at least 16 characters"},
+		{name: "short password", token: "password123456", wantSubstr: "at least 16 characters"},
+		{name: "weak change-me-please", token: "change-me-please", wantSubstr: "weak default"},
+		{name: "weak uppercase", token: "CHANGE-ME-PLEASE", wantSubstr: "weak default"},
+		{name: "weak numeric", token: "1234567890123456", wantSubstr: "weak default"},
+		{name: "weak padded", token: "  1234567890123456  ", wantSubstr: "weak default"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("APP_ENV", EnvironmentProduction)
+			t.Setenv("ADMIN_TOKEN", tc.token)
+
+			cfg, err := Load()
+			if err == nil {
+				t.Fatalf("Load() = %+v, nil; want error", cfg)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("Load() error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+			if trimmed := strings.TrimSpace(tc.token); trimmed != "" && strings.Contains(err.Error(), trimmed) {
+				t.Fatalf("Load() error leaked ADMIN_TOKEN: %q", err.Error())
+			}
+		})
+	}
+
+	t.Run("strong token accepted", func(t *testing.T) {
+		clearProviderEnv(t)
+		t.Setenv("APP_ENV", "PRODUCTION")
+		t.Setenv("ADMIN_TOKEN", strongToken)
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Environment != EnvironmentProduction {
+			t.Fatalf("Environment = %q, want %q", cfg.Environment, EnvironmentProduction)
+		}
+		if cfg.AllowDemoCredentials {
+			t.Fatal("AllowDemoCredentials = true, want false in production")
+		}
+		if cfg.AdminToken != strongToken {
+			t.Fatalf("AdminToken = %q, want %q", cfg.AdminToken, strongToken)
+		}
+		if !cfg.AdminCookieSecure {
+			t.Fatal("AdminCookieSecure = false, want true by default in production")
+		}
+		if cfg.AdminSessionTTL != DefaultAdminSessionTTL {
+			t.Fatalf("AdminSessionTTL = %v, want %v", cfg.AdminSessionTTL, DefaultAdminSessionTTL)
+		}
+	})
+}
+
+func TestLoadAdminSessionTTL(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		clearProviderEnv(t)
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.AdminSessionTTL != DefaultAdminSessionTTL {
+			t.Fatalf("AdminSessionTTL = %v, want %v", cfg.AdminSessionTTL, DefaultAdminSessionTTL)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{name: "minutes", raw: "30m", want: 30 * time.Minute},
+		{name: "seconds with whitespace", raw: " 45s ", want: 45 * time.Second},
+		{name: "blank falls back to default", raw: "   ", want: DefaultAdminSessionTTL},
+	} {
+		t.Run("valid "+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("ADMIN_SESSION_TTL", tc.raw)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.AdminSessionTTL != tc.want {
+				t.Fatalf("AdminSessionTTL = %v, want %v", cfg.AdminSessionTTL, tc.want)
+			}
+		})
+	}
+
+	for _, raw := range []string{"0s", "-5m", "15", "abc", "25h"} {
+		t.Run("invalid "+raw, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("ADMIN_SESSION_TTL", raw)
+
+			cfg, err := Load()
+			if err == nil {
+				t.Fatalf("Load() = %+v, nil; want error", cfg)
+			}
+			if !strings.Contains(err.Error(), "ADMIN_SESSION_TTL") {
+				t.Fatalf("Load() error = %q, want ADMIN_SESSION_TTL", err.Error())
+			}
+		})
+	}
+}
+
+func TestLoadAdminCookieSecure(t *testing.T) {
+	const strongToken = "prod-admin-token-9f2c7a1b4e"
+	cases := []struct {
+		name       string
+		appEnv     string
+		raw        string
+		want       bool
+		wantErrors bool
+	}{
+		{name: "development default", appEnv: "", raw: "", want: false},
+		{name: "production default", appEnv: EnvironmentProduction, raw: "", want: true},
+		{name: "development explicit true", appEnv: EnvironmentDevelopment, raw: "true", want: true},
+		{name: "development explicit 1", appEnv: EnvironmentDevelopment, raw: "1", want: true},
+		{name: "production explicit false", appEnv: EnvironmentProduction, raw: "false", want: false},
+		{name: "production explicit off", appEnv: EnvironmentProduction, raw: " OFF ", want: false},
+		{name: "invalid boolean", appEnv: EnvironmentDevelopment, raw: "maybe", wantErrors: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("APP_ENV", tc.appEnv)
+			t.Setenv("ADMIN_TOKEN", strongToken)
+			t.Setenv("ADMIN_COOKIE_SECURE", tc.raw)
+
+			cfg, err := Load()
+			if tc.wantErrors {
+				if err == nil {
+					t.Fatalf("Load() = %+v, nil; want error", cfg)
+				}
+				if !strings.Contains(err.Error(), "ADMIN_COOKIE_SECURE") {
+					t.Fatalf("Load() error = %q, want ADMIN_COOKIE_SECURE", err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.AdminCookieSecure != tc.want {
+				t.Fatalf("AdminCookieSecure = %v, want %v", cfg.AdminCookieSecure, tc.want)
 			}
 		})
 	}

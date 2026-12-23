@@ -39,8 +39,9 @@ func TestAdminAuthenticationAndModuleAssembly(t *testing.T) {
 		t.Fatal("repository was called before authentication")
 	}
 
+	sessionCookie := loginAdmin(t, handler, "test-admin-token")
 	request := httptest.NewRequest(http.MethodGet, "/admin/overview", nil)
-	request.Header.Set("X-Admin-Token", "test-admin-token")
+	request.AddCookie(sessionCookie)
 	authorized := httptest.NewRecorder()
 	handler.ServeHTTP(authorized, request)
 	if authorized.Code != http.StatusOK {
@@ -210,10 +211,34 @@ func TestAdminProvidersLegacyTokenHubFallback(t *testing.T) {
 	})
 }
 
+func loginAdmin(t *testing.T, handler http.Handler, adminToken string) *http.Cookie {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"token": adminToken})
+	if err != nil {
+		t.Fatalf("marshal login body: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("POST /admin/login status = %d, body=%s", recorder.Code, recorder.Body.String())
+	}
+	cookies := recorder.Result().Cookies()
+	for _, cookie := range cookies {
+		if cookie.Name == adminSessionCookieName {
+			return cookie
+		}
+	}
+	t.Fatalf("POST /admin/login did not set %s cookie", adminSessionCookieName)
+	return nil
+}
+
 func adminProvidersRequestRaw(t *testing.T, handler http.Handler, adminToken string) string {
 	t.Helper()
+	sessionCookie := loginAdmin(t, handler, adminToken)
 	req := httptest.NewRequest(http.MethodGet, "/admin/providers", nil)
-	req.Header.Set("X-Admin-Token", adminToken)
+	req.AddCookie(sessionCookie)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusOK {
@@ -549,6 +574,7 @@ func TestBodyLimitOnlyAppliesToChat(t *testing.T) {
 		t.Fatalf("boundary chat status=%d calls=%d, want 200/1", boundaryRecorder.Code, chatCalls)
 	}
 
+	adminCookie := loginAdmin(t, handler, cfg.AdminToken)
 	otherRoutes := []struct {
 		name   string
 		method string
@@ -562,7 +588,7 @@ func TestBodyLimitOnlyAppliesToChat(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(oversized))
 			if tc.path == "/admin/overview" {
-				req.Header.Set("X-Admin-Token", "test-admin-token")
+				req.AddCookie(adminCookie)
 			}
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, req)

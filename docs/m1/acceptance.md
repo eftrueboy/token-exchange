@@ -35,7 +35,7 @@
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射；`alias.Provider` 未用于选择 Provider | 建立真实路由；记录实际命中渠道；明确默认渠道、优先级和禁用语义 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现 | 保留鉴权；补充 Key 生命周期及租户状态策略；补真实 Redis/多实例验收 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
-| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；auth/routing/facts/adminapi 已有真实 PostgreSQL 集成测试；CI 缺失 | 补齐 SSE、取消、限流和故障测试；验证迁移失败回滚与校验和冲突；建立 CI 质量门禁 |
+| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、GitHub Actions CI 与真实上游 Smoke Test 已通过 | 验证迁移失败回滚与校验和冲突；补端到端浏览器测试 |
 | 9 | 演示脚本和架构说明 | 部分实现 | `docs/architecture.md` 已记录模块结构与集成状态；无演示脚本 | 增加可重复演示脚本；持续补充运行验收证据 |
 
 **结论：** M1 尚不能标记为完成。当前最接近可用原型，但真实上游、多 Provider 运行验收、故障处理和测试证据仍不满足验收。
@@ -62,13 +62,13 @@
 |---|---|---|---|
 | P0 | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化 | 已披露的残余风险；完整启动收敛仍延后 |
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
-| P0 | 默认管理员弱口令、Token 持久化、演示 Key 进入前端 | `gateway/internal/config/config.go`、`web/src/api/client.ts`、`web/src/pages/PlaygroundPage.tsx` | 凭据泄露和越权风险 |
+| P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go` | 生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子并限制 `/metrics` 暴露 |
 | P1 | 单 Provider，路由字段未真正生效 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go` | 不满足多 Provider 验收 |
-| P1 | 限流仅 miniredis 验证，缺真实 Redis/多实例验收 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go` | 故障与分布式语义仍需运行验证 |
+| P1 | 限流已有真实 Redis 与多实例共享验收，仍缺 Redis 故障注入演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go` | 故障恢复语义仍需运行验证 |
 | P1 | 非流式响应体无总超时，流式无空闲超时 | `gateway/internal/modules/provider/tokenhub.go` | 慢连接长期占用资源 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |
 | P1 | 迁移基础流程已在 WSL 验证，失败回滚和校验和冲突仍缺真实数据库证据 | `migrations/run.sh`、`compose.yaml` | 自动化迁移测试和故障演练不足 |
-| P1 | 测试覆盖不足 | 已有模块、契约、HTTP 与真实 PostgreSQL 测试；CI、前端和真实上游运行验收缺失 | 关键路径仍缺少持续集成和端到端保障 |
+| P1 | 测试覆盖不足 | 已有模块、契约、HTTP、真实 PostgreSQL/Redis、前端 lint/build、CI 与真实上游 Smoke Test；仍缺端到端浏览器测试 | 关键路径仍缺少端到端 UI 保障 |
 | P2 | Admin 聚合直接转换原始 Usage JSON | `gateway/internal/modules/adminapi/postgres.go` | 异常 Usage 可能导致接口 500 |
 | P2 | Playground SSE 边界、失败上下文、价格 rowKey 问题 | `web/src/pages/PlaygroundPage.tsx`、`web/src/pages/ModelsPage.tsx` | 交互和展示错误 |
 | P2 | 完整请求体写入日志 | `gateway/internal/modules/provider/tokenhub.go` | 可能泄露 prompt 和业务数据 |
@@ -83,12 +83,12 @@
 | D-02 | 日志与用量一致性 | 当前无事务、无幂等 | 同一数据库事务写入请求与用量；增加唯一约束和明确失败策略 | 已确认，2026-12-22 |
 | D-03 | 成本售价分离 | M1 Scope 要求承载；Usage Event 无价格版本和金额字段 | M1 保留价格版本关联及原始成本/售价快照能力，不在 M1 执行扣费 | 已确认，2026-12-22 |
 | D-04 | Provider 与路由模型 | 路线图要求多 Provider；当前别名表只能绑定一个 Provider | 明确 M1 最小 providers、provider_models、routing_configs 等价模型 | 已确认，2026-12-22 |
-| D-05 | Demo Key 与默认管理员口令 | 当前存在公开演示凭据和弱默认值 | 仅限可丢弃开发环境；生产启动拒绝弱默认值 | 待项目负责人确认 |
+| D-05 | Demo Key 与默认管理员口令 | 当前存在公开演示凭据和弱默认值 | 仅限可丢弃开发环境；生产启动拒绝弱默认值 | 已确认，2026-12-24：生产拒绝弱默认口令并禁用演示 Key |
 | D-06 | 流式取消的计量语义 | 取消后仍可能已消耗上游 Token | 区分请求状态与 Usage 状态；取消不等于用量未知，也不等于成功 | 已确认，2026-12-22 |
 | D-07 | Redis 使用范围 | M1 用于基础 RPM 限流 | 已确认：M1 接入 Redis，2026-12-23 |
-| D-08 | 管理端登录方案 | 当前共享静态 Token，前端持久化 | 短期会话与 HttpOnly Cookie 为优先方案，过渡方案另行确认 | 待项目负责人确认 |
+| D-08 | 管理端登录方案 | 当前共享静态 Token，前端持久化 | 短期会话与 HttpOnly Cookie 为优先方案，过渡方案另行确认 | 已确认，2026-12-24：短期会话 + HttpOnly Cookie，不建设完整 RBAC |
 
-决策记录见 `docs/m1/adr/README.md`。D-01～D-04、D-06、D-07 已确认方向，但具体 R2 设计、迁移和测试方案批准前，相关代码任务应停留在设计和审查阶段；D-05、D-08 仍待确认。
+决策记录见 `docs/m1/adr/README.md`。D-01～D-10 均已确认方向；具体 R2 事实模型与生产迁移仍须按各自审批执行，不得将 M1 标记为验收完成。
 
 ## 6. 推荐执行顺序
 

@@ -338,3 +338,13 @@
 - 未实现 Failover、熔断拒绝、主动探测或多 attempt 事实模型。
 - 主工作区全量测试（含真实 PostgreSQL/Redis）、vet、build 通过。
 - 独立审核：无代码阻塞。
+
+## 26. D-05/D-08 生产凭据门禁与管理端会话证据（2026-12-24）
+
+- `APP_ENV=production` 拒绝弱默认或短于 16 字符的 `ADMIN_TOKEN`，错误信息不回显令牌；禁用迁移 002 演示 Key 哈希。
+- `ADMIN_SESSION_TTL` 默认 15m、上限 24h；`ADMIN_COOKIE_SECURE` 在生产默认 true。
+- `/admin/login`、`/admin/logout`、`/admin/session` 使用短期会话与 HttpOnly Cookie；恒定时间口令比较、32 字节随机 ID、Origin 校验、注销立即撤销；彻底移除 `X-Admin-Token` 与 `localStorage` 令牌持久化。
+- 前端移除硬编码演示 Key，改为 `credentials: 'include'` 会话探测。
+- 真实 PostgreSQL 用例 `TestProductionBlocksSeededDemoKeyPostgres` 与全量测试（含真实 PostgreSQL/Redis）、vet、build、npm lint/build 通过。
+- 独立 R2 审核：无阻塞；非阻塞收尾项已关闭。
+- 生产环境部署验收与多实例共享会话设计仍未执行。

@@ -37,11 +37,10 @@ interface Message {
     meta?: CallMeta
 }
 
-const DEMO_API_KEY = 'sk-demo-123456'
 const DEMO_MODEL = 'chat-default'
 
 export default function PlaygroundPage() {
-    const [apiKey, setApiKey] = useState(DEMO_API_KEY)
+    const [apiKey, setApiKey] = useState('')
     const [modelAlias, setModelAlias] = useState(DEMO_MODEL)
     const [stream, setStream] = useState(true)
     const [maxTokens, setMaxTokens] = useState(128)
@@ -315,11 +314,11 @@ export default function PlaygroundPage() {
             <Col xs={24} lg={7}>
                 <Card title="调用配置">
                     <Form layout="vertical">
-                        <Form.Item label="API Key" tooltip="用户侧 Bearer Token，演示 Key 为 sk-demo-123456">
+                        <Form.Item label="API Key" tooltip="用户侧 Bearer Token，请自行输入自己的 API Key">
                             <Input.Password
                                 value={apiKey}
                                 onChange={(e) => setApiKey(e.target.value)}
-                                placeholder="sk-demo-123456"
+                                placeholder="请输入自己的 API Key"
                             />
                         </Form.Item>
 

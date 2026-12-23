@@ -61,7 +61,12 @@ func New(deps Deps) http.Handler {
 		adminProviderCfg.TokenHubKeySet = deps.Cfg.ProviderAAPIKey != ""
 	}
 	adminHandler := adminmodule.NewHandler(adminRepository, adminProviderCfg)
-	mux.Handle("/admin/", adminAuthMiddleware(deps.Cfg.AdminToken, adminHandler))
+	sessions := newAdminSessions(deps.Cfg.AdminSessionTTL)
+	secureCookie := deps.Cfg.AdminCookieSecure
+	mux.Handle("POST /admin/login", adminLoginHandler(deps.Cfg.AdminToken, sessions, secureCookie))
+	mux.Handle("POST /admin/logout", adminLogoutHandler(sessions, secureCookie))
+	mux.Handle("GET /admin/session", adminAuthMiddleware(sessions, adminSessionStatusHandler()))
+	mux.Handle("/admin/", adminAuthMiddleware(sessions, adminHandler))
 
 	return mux
 }

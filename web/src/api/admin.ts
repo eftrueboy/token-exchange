@@ -1,4 +1,4 @@
-import { adminFetch, verifyAdminToken } from './client'
+import { adminFetch } from './client'
 import type {
     Overview,
     TimeseriesPoint,
@@ -9,9 +9,7 @@ import type {
     Provider,
 } from '../types/admin'
 
-export function checkAdminToken(token: string) {
-    return verifyAdminToken(token)
-}
+export { adminLogin, adminLogout, checkAdminSession } from './client'
 
 export function fetchOverview() {
     return adminFetch<Overview>('/admin/overview')

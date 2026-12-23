@@ -36,7 +36,7 @@ Repository 只依赖 `infra/database.Querier`（仅暴露 `Query` / `QueryRow`�
 
 ### 3.1 路由
 
-`NewHandler` 注册六个路由；鉴权由集成入口的 `X-Admin-Token` 中间件完成，不在本模块内。
+`NewHandler` 注册六个路由；鉴权由集成入口的短期会话 Cookie 中间件完成，不在本模块内。
 
 | 方法 | 路径 | 查询参数 | 回退值 |
 |---|---|---|---|

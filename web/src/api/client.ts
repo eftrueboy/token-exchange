@@ -1,17 +1,3 @@
-const TOKEN_KEY = 'token_exchange_admin_token'
-
-export function getAdminToken(): string | null {
-    return localStorage.getItem(TOKEN_KEY)
-}
-
-export function setAdminToken(token: string) {
-    localStorage.setItem(TOKEN_KEY, token)
-}
-
-export function clearAdminToken() {
-    localStorage.removeItem(TOKEN_KEY)
-}
-
 export class ApiError extends Error {
     status: number
     constructor(message: string, status: number) {
@@ -20,10 +6,45 @@ export class ApiError extends Error {
     }
 }
 
-export async function verifyAdminToken(token: string): Promise<boolean> {
+async function parseErrorMessage(res: Response): Promise<string> {
+    let message = res.statusText
     try {
-        const res = await fetch('/admin/overview', {
-            headers: { 'X-Admin-Token': token },
+        const data = await res.json()
+        message = data?.error?.message || data?.error || JSON.stringify(data)
+    } catch {
+        // ignore
+    }
+    return String(message)
+}
+
+async function assertOk(res: Response): Promise<void> {
+    if (!res.ok) {
+        throw new ApiError(await parseErrorMessage(res), res.status)
+    }
+}
+
+export async function adminLogin(token: string): Promise<void> {
+    const res = await fetch('/admin/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+    })
+    await assertOk(res)
+}
+
+export async function adminLogout(): Promise<void> {
+    const res = await fetch('/admin/logout', {
+        method: 'POST',
+        credentials: 'include',
+    })
+    await assertOk(res)
+}
+
+export async function checkAdminSession(): Promise<boolean> {
+    try {
+        const res = await fetch('/admin/session', {
+            credentials: 'include',
         })
         return res.ok
     } catch {
@@ -32,25 +53,11 @@ export async function verifyAdminToken(token: string): Promise<boolean> {
 }
 
 export async function adminFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
-    const token = getAdminToken()
     const headers = new Headers(options.headers)
     headers.set('Content-Type', 'application/json')
-    if (token) {
-        headers.set('X-Admin-Token', token)
-    }
 
-    const res = await fetch(path, { ...options, headers })
-
-    if (!res.ok) {
-        let message = res.statusText
-        try {
-            const data = await res.json()
-            message = data?.error?.message || data?.error || JSON.stringify(data)
-        } catch {
-            // ignore
-        }
-        throw new ApiError(String(message), res.status)
-    }
+    const res = await fetch(path, { ...options, headers, credentials: 'include' })
+    await assertOk(res)
 
     return res.json() as Promise<T>
 }

@@ -1,4 +1,4 @@
-import { Layout, Menu, Button, Typography, Tag } from 'antd'
+import { Layout, Menu, Button, Typography, Tag, message } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
     DashboardOutlined,
@@ -64,9 +64,14 @@ export default function AdminLayout() {
                         <Tag color="green">M1</Tag>
                         <Button
                             icon={<LogoutOutlined />}
-                            onClick={() => {
-                                logout()
-                                navigate('/login')
+                            onClick={async () => {
+                                try {
+                                    await logout()
+                                } catch {
+                                    message.error('退出请求失败，已清除本地会话状态')
+                                } finally {
+                                    navigate('/login')
+                                }
                             }}
                         >
                             退出
