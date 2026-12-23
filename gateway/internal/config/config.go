@@ -25,6 +25,12 @@ const (
 	EnvironmentProduction = "production"
 	// DefaultAdminSessionTTL bounds the lifetime of an admin session cookie.
 	DefaultAdminSessionTTL = 15 * time.Minute
+	// DefaultProviderNonStreamTimeout bounds a complete non-streaming upstream call.
+	DefaultProviderNonStreamTimeout = 60 * time.Second
+	// DefaultProviderStreamIdleTimeout bounds idle time between streaming reads.
+	DefaultProviderStreamIdleTimeout = 120 * time.Second
+	// maxProviderTimeout is the upper bound for both provider timeout settings.
+	maxProviderTimeout = 30 * time.Minute
 	// DemoAPIKeyHash is the SHA-256 hex hash of the demo key seeded by
 	// migrations/002_api_keys.sql. It is blocked when demo credentials are off.
 	DemoAPIKeyHash = "021a8aa1ce2f5a0ab7b5d5c8583521f99f3121e4149dc31e71dbb38ef6a2944e"
@@ -55,25 +61,27 @@ type ProviderConfig struct {
 }
 
 type Config struct {
-	Port                 string
-	DatabaseURL          string
-	ProviderABaseURL     string
-	ProviderAAPIKey      string
-	ProviderAModel       string
-	DemoTenantID         string
-	DemoUserID           string
-	DemoAPIKeyID         string
-	AdminToken           string
-	Environment          string
-	AllowDemoCredentials bool
-	AdminSessionTTL      time.Duration
-	AdminCookieSecure    bool
-	MaxRequestBodyBytes  int64
-	Providers            []ProviderConfig
-	RedisAddr            string
-	RedisPassword        string
-	RateLimitRPM         int
-	RateLimitTimeout     time.Duration
+	Port                      string
+	DatabaseURL               string
+	ProviderABaseURL          string
+	ProviderAAPIKey           string
+	ProviderAModel            string
+	DemoTenantID              string
+	DemoUserID                string
+	DemoAPIKeyID              string
+	AdminToken                string
+	Environment               string
+	AllowDemoCredentials      bool
+	AdminSessionTTL           time.Duration
+	AdminCookieSecure         bool
+	ProviderNonStreamTimeout  time.Duration
+	ProviderStreamIdleTimeout time.Duration
+	MaxRequestBodyBytes       int64
+	Providers                 []ProviderConfig
+	RedisAddr                 string
+	RedisPassword             string
+	RateLimitRPM              int
+	RateLimitTimeout          time.Duration
 }
 
 // Load reads configuration from environment variables. PROVIDERS_JSON must be
@@ -107,24 +115,26 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		Port:                 getenv("GATEWAY_PORT", "8080"),
-		DatabaseURL:          os.Getenv("DATABASE_URL"),
-		ProviderABaseURL:     os.Getenv("PROVIDER_A_BASE_URL"),
-		ProviderAAPIKey:      os.Getenv("PROVIDER_A_API_KEY"),
-		ProviderAModel:       os.Getenv("PROVIDER_A_MODEL"),
-		DemoTenantID:         getenv("DEMO_TENANT_ID", "tenant_demo"),
-		DemoUserID:           getenv("DEMO_USER_ID", "user_demo"),
-		DemoAPIKeyID:         getenv("DEMO_API_KEY_ID", "key_demo"),
-		AdminToken:           adminToken,
-		Environment:          env,
-		AllowDemoCredentials: env != EnvironmentProduction,
-		AdminSessionTTL:      sessionTTL,
-		AdminCookieSecure:    cookieSecure,
-		MaxRequestBodyBytes:  DefaultMaxRequestBodyBytes,
-		RedisAddr:            getenv("REDIS_ADDR", DefaultRedisAddr),
-		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
-		RateLimitRPM:         DefaultRateLimitRPM,
-		RateLimitTimeout:     DefaultRateLimitTimeout,
+		Port:                      getenv("GATEWAY_PORT", "8080"),
+		DatabaseURL:               os.Getenv("DATABASE_URL"),
+		ProviderABaseURL:          os.Getenv("PROVIDER_A_BASE_URL"),
+		ProviderAAPIKey:           os.Getenv("PROVIDER_A_API_KEY"),
+		ProviderAModel:            os.Getenv("PROVIDER_A_MODEL"),
+		DemoTenantID:              getenv("DEMO_TENANT_ID", "tenant_demo"),
+		DemoUserID:                getenv("DEMO_USER_ID", "user_demo"),
+		DemoAPIKeyID:              getenv("DEMO_API_KEY_ID", "key_demo"),
+		AdminToken:                adminToken,
+		Environment:               env,
+		AllowDemoCredentials:      env != EnvironmentProduction,
+		AdminSessionTTL:           sessionTTL,
+		AdminCookieSecure:         cookieSecure,
+		ProviderNonStreamTimeout:  DefaultProviderNonStreamTimeout,
+		ProviderStreamIdleTimeout: DefaultProviderStreamIdleTimeout,
+		MaxRequestBodyBytes:       DefaultMaxRequestBodyBytes,
+		RedisAddr:                 getenv("REDIS_ADDR", DefaultRedisAddr),
+		RedisPassword:             os.Getenv("REDIS_PASSWORD"),
+		RateLimitRPM:              DefaultRateLimitRPM,
+		RateLimitTimeout:          DefaultRateLimitTimeout,
 	}
 
 	maxBody, err := parseMaxRequestBodyBytes(os.Getenv("MAX_REQUEST_BODY_BYTES"))
@@ -144,6 +154,20 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.RateLimitTimeout = timeout
+
+	nonStreamRaw := os.Getenv("PROVIDER_NON_STREAM_TIMEOUT")
+	nonStreamTimeout, err := parseProviderTimeout("PROVIDER_NON_STREAM_TIMEOUT", nonStreamRaw, DefaultProviderNonStreamTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ProviderNonStreamTimeout = nonStreamTimeout
+
+	streamIdleRaw := os.Getenv("PROVIDER_STREAM_IDLE_TIMEOUT")
+	streamIdleTimeout, err := parseProviderTimeout("PROVIDER_STREAM_IDLE_TIMEOUT", streamIdleRaw, DefaultProviderStreamIdleTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ProviderStreamIdleTimeout = streamIdleTimeout
 
 	providersJSON := os.Getenv("PROVIDERS_JSON")
 	if strings.TrimSpace(providersJSON) == "" {
@@ -266,6 +290,18 @@ func parseRateLimitTimeout(raw string) (time.Duration, error) {
 	}
 	if value <= 0 {
 		return 0, fmt.Errorf("invalid RATE_LIMIT_TIMEOUT %q: must be greater than 0", raw)
+	}
+	return value, nil
+}
+
+func parseProviderTimeout(name, raw string, def time.Duration) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return def, nil
+	}
+	value, err := time.ParseDuration(trimmed)
+	if err != nil || value <= 0 || value > maxProviderTimeout {
+		return 0, fmt.Errorf("invalid %s %q: must be a positive duration up to 30m such as %s", name, raw, def)
 	}
 	return value, nil
 }

@@ -1,7 +1,7 @@
 # provider 模块
 
 **状态：** 已实现、自测通过；`OpenAICompatible` 泛化提供方及 `TokenHub` 兼容别名已就绪，TokenHub 已通过 `Registry` 装配进 `main` / `inference`。
-**风险等级：** R1（只读上游调用泛化与内存注册表；无数据库、无新表、无新迁移、无新错误哨兵、无超时参数或 SSE 抽象）。
+**风险等级：** R1（只读上游调用泛化、内存注册表与可配置超时预算；无数据库、无新表、无新迁移、无新错误哨兵或 SSE 抽象）。
 **范围依据：** `docs/engineering/ENGINEERING_RULES.md` 第二十一章；`gateway/internal/contracts/provider/README.md`。
 **代码位置：** `gateway/internal/modules/provider/`。
 
@@ -40,18 +40,18 @@
 | 项目 | 行为 |
 |---|---|
 | `Name()` | `OpenAICompatible` 返回构造时传入并去除首尾空白的 `name`；`TokenHub` 固定返回 `"tokenhub"` |
-| 构造 | `NewOpenAICompatible` 对 `name` 去首尾空白，对 `baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空则返回普通 error（`provider name must not be empty` / `provider base URL must not be empty`）与 `nil`；随后用 `net/url.Parse` 校验，仅允许 `http`/`https`（大小写不敏感）且 `Host` 非空，否则返回普通 error（`provider base URL is invalid: ...` / `provider base URL must be an http or https URL with a host`）与 `nil`；`NewTokenHub` 保持无 error 返回值与不校验 `baseURL` 的旧行为；`baseURL` 去掉尾部 `/`；`http.Client` 无整体 `Timeout`，`Transport` 仅设置 `ResponseHeaderTimeout: 30 * time.Second` |
+| 构造 | `NewOpenAICompatible` 对 `name` 去首尾空白，对 `baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空则返回普通 error（`provider name must not be empty` / `provider base URL must not be empty`）与 `nil`；随后用 `net/url.Parse` 校验，仅允许 `http`/`https`（大小写不敏感）且 `Host` 非空，否则返回普通 error（`provider base URL is invalid: ...` / `provider base URL must be an http or https URL with a host`）与 `nil`；`NewTokenHub` 保持无 error 返回值与不校验 `baseURL` 的旧行为；`baseURL` 去掉尾部 `/`；`http.Client` 无整体 `Timeout`，`Transport` 设置 `ResponseHeaderTimeout: 30 * time.Second`；新增 `NewOpenAICompatibleWithTimeouts` 显式传入非流式总超时与流式空闲超时（<=0 回退默认 60s / 120s），`NewOpenAICompatible` 与 `NewTokenHub` 委托默认常量 |
 | 请求地址 | `POST <baseURL>/chat/completions`，请求体为 `bytes.NewReader(req.Body)` 原样发送；`UpstreamModel` 仅作元数据，不重写 Body |
 | 公共请求头 | `Authorization: Bearer <apiKey>`、`User-Agent: curl/8.0`、`Content-Type: application/json` |
 | 流式请求头 | 在上述请求头基础上增加 `Accept: text/event-stream` |
 | 非流式日志 | 保留 `log.Printf("upstream url=%s body=%s", url, string(req.Body))`；流式调用无此日志 |
-| 非流式 `< 400` | 读取完整响应体（defer 关闭），返回 `ChatResponse{Body: 原始字节, HTTPStatus: 状态码}` |
+| 非流式 `< 400` | 整个请求（含响应头与响应体读取）受 `nonStreamTimeout` 约束；读取完整响应体（defer 关闭），返回 `ChatResponse{Body: 原始字节, HTTPStatus: 状态码}`；自有超时归 `KindTimeout`，客户端取消仍归 `KindCanceled` |
 | 非流式 `>= 400` | 排空并关闭响应体，返回 `*contractprovider.Error`：`429` 为 `http_429`（解析 `Retry-After` 秒数或 HTTP 日期，非法/过期/溢出为 0），其余 4xx 为 `http_4xx`，5xx 为 `http_5xx`，`HTTPStatus` 为上游状态码；`Cause` 为脱敏错误（`upstream status <code>`），绝不回显上游响应正文 |
-| 流式 `< 400` | 直接返回 `resp.Body`（原始 `io.ReadCloser`，不包装），由调用方关闭并逐行读取 SSE；返回流后的读取错误仍由调用方（inference）分类 |
+| 流式 `< 400` | 返回包裹了空闲超时逻辑的 `io.ReadCloser`（无总超时），每次 Read 受 `streamIdleTimeout` 约束；超时取消内部上游请求上下文并将错误归一化为 `context.DeadlineExceeded`，由调用方（inference）归为 `KindTimeout`；其他读取错误与字节流保持原语义，由调用方关闭与分类 |
 | 流式 `>= 400` | 排空并关闭响应体后返回与非流式相同的 `*contractprovider.Error` 分类与脱敏规则 |
 | 传输/上下文错误 | `http.Client.Do`、`http.NewRequestWithContext` 与非流式 `io.ReadAll` 失败均分类为 `*contractprovider.Error`：`context.Canceled` → `canceled`，`context.DeadlineExceeded`/`net.Error.Timeout()` → `timeout`，拨号/DNS/TLS/重置/提前 EOF → `connection`，其余 → `unknown`；`HTTPStatus=0`，`Cause` 保留底层错误（剥离 `url.Error` 外层以避免 URL 外泄）并通过 `Unwrap` 支持 `errors.Is` / `errors.As` |
 
-不新增错误哨兵、超时参数或 SSE 抽象；不修改请求体与响应体的原始字节语义；不改变 HTTP Schema、数据库结构与上游请求行为；不实现健康跟踪、熔断或 Failover。
+不新增错误哨兵或 SSE 抽象；不修改请求体与响应体的原始字节语义；不改变 HTTP Schema、数据库结构与上游请求行为；不实现健康跟踪、熔断或 Failover。超时预算由 `PROVIDER_NON_STREAM_TIMEOUT` / `PROVIDER_STREAM_IDLE_TIMEOUT` 配置并经 `main` 装配。
 
 ## 4. Registry（并发安全注册表）
 
@@ -115,14 +115,14 @@ inferenceSvc := inference.NewService(routingSvc, resolver, factsSvc, observer)
 
 - `ChatRequest`、`ChatResponse`、`Provider` 均为契约类型别名；`NewOpenAICompatible` 返回 `*OpenAICompatible`，`NewTokenHub` 返回 `*TokenHub`（`OpenAICompatible` 别名），两者均满足 `contractprovider.Provider`。
 - `*Registry` 满足 `contractinference.ProviderResolver`（`Resolve(name string) (provider.Provider, bool)`），与 `MockProviderResolver` 可替换。
-- 已核对 `contracts/provider/README.md` 第 5 节五条提供方要求：标识（TokenHub 为 `"tokenhub"`，OpenAICompatible 为构造时传入的名称）、非流式请求头与响应头超时、流式 `Accept` 头与 `< 400` 返回原始 Body、`>= 400` 读取并关闭 Body 后返回普通 error、无新增哨兵/超时/SSE 抽象，并补跑了提供方契约测试。
+- 已核对 `contracts/provider/README.md` 第 5 节五条提供方要求：标识（TokenHub 为 `"tokenhub"`，OpenAICompatible 为构造时传入的名称）、非流式请求头与响应头超时、流式 `Accept` 头与 `< 400` 返回带空闲超时语义的 `io.ReadCloser`、`>= 400` 读取并关闭 Body 后返回结构化 `provider.Error`、无新增哨兵/SSE 抽象，并补跑了提供方契约测试。
 - 未发现契约缺陷，无需提交契约变更申请。
 
 ## 8. 测试与验证
 
 模块内测试文件：
 
-- `tokenhub_test.go`（httptest + 自定义 `RoundTripper` 单元测试）：原有构造/请求头/日志/别名兼容断言保留；上游与传输错误断言改为结构化分类与 `errors.Is` Cause；补 4xx/429/5xx 分类、429 `Retry-After`（秒数/HTTP 日期/非法与过期/溢出）、传输错误（取消/超时/连接/未知/URL 脱敏）、非流式 Body 读失败分类、响应正文脱敏，以及流式返回后原始 `ReadCloser` 不包装的断言。
+- `tokenhub_test.go`（httptest + 自定义 `RoundTripper` 单元测试）：原有构造/请求头/日志/别名兼容断言保留；上游与传输错误断言改为结构化分类与 `errors.Is` Cause；补 4xx/429/5xx 分类、429 `Retry-After`（秒数/HTTP 日期/非法与过期/溢出）、传输错误（取消/超时/连接/未知/URL 脱敏）、非流式 Body 读失败分类、响应正文脱敏、非流式总超时与取消区分、流式空闲超时与字节流透传，以及流式返回后不包装为 `provider.Error` 的断言。
 - `contract_test.go`（真实提供方契约测试）：原有契约形状与替换性断言保留；上游错误断言改为经 `contractprovider.Provider` 接口获取 `*contractprovider.Error`、`IsKind`、`HTTPStatus` 与 `errors.Is` Cause，并断言不回显上游正文。
 - `registry_test.go`（注册表单元与并发测试，8 个测试，未修改）：编译期 `ProviderResolver` 断言、空注册表、空 name/nil/重复注册拒绝且不覆盖、Names 升序与快照隔离、经 `contractinference.ProviderResolver` 调用真实 `TokenHub`、零值可用、32 写 × 16 读并发注册/解析/快照、32 协程竞争同一 name 仅一次成功。
 
@@ -165,4 +165,5 @@ go -C gateway vet ./...
 - `TokenHub` 与 `OpenAICompatible` 不支持零值使用：必须通过 `NewTokenHub` 或 `NewOpenAICompatible` 构造，零值的 `client` 为 `nil`、`baseURL` 为空，调用方法会失败或 panic；`Registry` 零值仍可直接 `Register` / `Resolve` / `Names`。
 - 非流式请求保留 `log.Printf` 记录上游 URL 与请求体（与旧实现一致，含原本的敏感信息暴露面）。
 - `ResponseHeaderTimeout` 为硬编码 30 秒，不可配置；未通过 30 秒真实等待测试验证，而以客户端配置断言覆盖。
+- 流式空闲超时采用内部可取消上下文 + 每次 Read 重置计时器实现（Go 1.27 无客户端 `SetReadDeadline` API）；空闲到期会取消上游请求，不支持在超时后继续同一流。
 - 本环境无 `gcc`，竞态检测器无法运行；并发行为仅由并发单元测试验证。

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -988,8 +989,8 @@ func TestOpenAICompatibleStreamReadErrorAfterReturnIsNotWrapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChatCompletionsStream returned error: %v", err)
 	}
-	if stream != body {
-		t.Fatalf("stream = %T, want raw resp.Body %T unwrapped", stream, body)
+	if stream == body {
+		t.Fatalf("stream = %T, want idle-timeout ReadCloser wrapping resp.Body", stream)
 	}
 	got, err := io.ReadAll(stream)
 	if !errors.Is(err, readErr) {
@@ -1007,5 +1008,222 @@ func TestOpenAICompatibleStreamReadErrorAfterReturnIsNotWrapped(t *testing.T) {
 	}
 	if body.closed != 1 {
 		t.Errorf("body closed %d times, want 1", body.closed)
+	}
+}
+
+func TestNewOpenAICompatibleWithTimeouts(t *testing.T) {
+	t.Run("defaults via constructors", func(t *testing.T) {
+		p, err := NewOpenAICompatible("partner", "https://example.invalid/v1/", "key")
+		if err != nil {
+			t.Fatalf("NewOpenAICompatible() error = %v", err)
+		}
+		if p.nonStreamTimeout != DefaultNonStreamTimeout || p.streamIdleTimeout != DefaultStreamIdleTimeout {
+			t.Fatalf("timeouts = (%v, %v), want (%v, %v)", p.nonStreamTimeout, p.streamIdleTimeout,
+				DefaultNonStreamTimeout, DefaultStreamIdleTimeout)
+		}
+		hub := NewTokenHub("https://example.invalid/v1", "key")
+		if hub.nonStreamTimeout != DefaultNonStreamTimeout || hub.streamIdleTimeout != DefaultStreamIdleTimeout {
+			t.Fatalf("TokenHub timeouts = (%v, %v), want (%v, %v)", hub.nonStreamTimeout, hub.streamIdleTimeout,
+				DefaultNonStreamTimeout, DefaultStreamIdleTimeout)
+		}
+	})
+
+	t.Run("custom durations", func(t *testing.T) {
+		p, err := NewOpenAICompatibleWithTimeouts(" partner ", " https://example.invalid/v1/ ", "key",
+			15*time.Second, 45*time.Second)
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+		}
+		if p.Name() != "partner" || p.baseURL != "https://example.invalid/v1" {
+			t.Fatalf("name/baseURL = (%q, %q), want normalized values", p.Name(), p.baseURL)
+		}
+		if p.nonStreamTimeout != 15*time.Second || p.streamIdleTimeout != 45*time.Second {
+			t.Fatalf("timeouts = (%v, %v), want (15s, 45s)", p.nonStreamTimeout, p.streamIdleTimeout)
+		}
+	})
+
+	t.Run("non-positive durations fall back to defaults", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			nonStream  time.Duration
+			streamIdle time.Duration
+		}{
+			{name: "both zero", nonStream: 0, streamIdle: 0},
+			{name: "both negative", nonStream: -time.Second, streamIdle: -time.Minute},
+			{name: "non stream only", nonStream: 0, streamIdle: 30 * time.Second},
+			{name: "stream only", nonStream: 10 * time.Second, streamIdle: -1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := NewOpenAICompatibleWithTimeouts("partner", "https://example.invalid/v1", "key",
+					tc.nonStream, tc.streamIdle)
+				if err != nil {
+					t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+				}
+				wantNonStream := tc.nonStream
+				if wantNonStream <= 0 {
+					wantNonStream = DefaultNonStreamTimeout
+				}
+				wantStreamIdle := tc.streamIdle
+				if wantStreamIdle <= 0 {
+					wantStreamIdle = DefaultStreamIdleTimeout
+				}
+				if p.nonStreamTimeout != wantNonStream || p.streamIdleTimeout != wantStreamIdle {
+					t.Fatalf("timeouts = (%v, %v), want (%v, %v)",
+						p.nonStreamTimeout, p.streamIdleTimeout, wantNonStream, wantStreamIdle)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid identity still rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			baseURL string
+		}{
+			{name: "  ", baseURL: "https://example.invalid/v1"},
+			{name: "partner", baseURL: "  "},
+			{name: "partner", baseURL: "ftp://example.invalid"},
+		} {
+			p, err := NewOpenAICompatibleWithTimeouts(tc.name, tc.baseURL, "key", 10*time.Second, 20*time.Second)
+			if err == nil || p != nil {
+				t.Fatalf("NewOpenAICompatibleWithTimeouts(%q, %q) = (%v, %v), want plain error and nil",
+					tc.name, tc.baseURL, p, err)
+			}
+			assertUnwrappedError(t, err)
+		}
+	})
+}
+
+func TestOpenAICompatibleNonStreamTotalTimeoutCoversBodyRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAICompatibleWithTimeouts("slow", server.URL, "key", 120*time.Millisecond, 0)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+	}
+	resp, err := p.ChatCompletions(context.Background(), ChatRequest{Body: []byte(`{}`)})
+	if resp != nil {
+		t.Fatalf("resp = %#v, want nil", resp)
+	}
+	assertStructuredError(t, err, "slow", contractprovider.KindTimeout, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+}
+
+func TestOpenAICompatibleNonStreamClientCancelStaysCanceled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAICompatibleWithTimeouts("slow", server.URL, "key", 30*time.Second, 0)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+	resp, err := p.ChatCompletions(ctx, ChatRequest{Body: []byte(`{}`)})
+	if resp != nil {
+		t.Fatalf("resp = %#v, want nil", resp)
+	}
+	assertStructuredError(t, err, "slow", contractprovider.KindCanceled, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want errors.Is(err, context.Canceled)", err)
+	}
+}
+
+func TestOpenAICompatibleStreamIdleTimeoutBetweenChunks(t *testing.T) {
+	const firstChunk = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(firstChunk))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAICompatibleWithTimeouts("idle-stream", server.URL, "key", 0, 120*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+	}
+	stream, err := p.ChatCompletionsStream(context.Background(), ChatRequest{Body: []byte(`{"stream":true}`)})
+	if err != nil {
+		t.Fatalf("ChatCompletionsStream() error = %v", err)
+	}
+	defer stream.Close()
+
+	reader := bufio.NewReader(stream)
+	line, err := reader.ReadString('\n')
+	if err != nil || line != "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n" {
+		t.Fatalf("first line = %q, err = %v; want first chunk without error", line, err)
+	}
+	blank, err := reader.ReadString('\n')
+	if err != nil || blank != "\n" {
+		t.Fatalf("blank line = %q, err = %v; want SSE separator", blank, err)
+	}
+	_, err = reader.ReadString('\n')
+	if err == nil {
+		t.Fatal("idle read returned nil error, want idle timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stream read error = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+	var pe *contractprovider.Error
+	if errors.As(err, &pe) {
+		t.Fatalf("provider wrapped stream read error %v, want caller-side classification", err)
+	}
+}
+
+func TestOpenAICompatibleShortTimeoutsDoNotBreakFastResponses(t *testing.T) {
+	const nonStreamBody = `{"id":"chatcmpl-1"}`
+	const streamBody = "data: first\n\ndata: second\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: first\n\n"))
+			w.(http.Flusher).Flush()
+			time.Sleep(15 * time.Millisecond)
+			_, _ = w.Write([]byte("data: second\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(nonStreamBody))
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAICompatibleWithTimeouts("fast", server.URL, "key", 2*time.Second, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleWithTimeouts() error = %v", err)
+	}
+	resp, err := p.ChatCompletions(context.Background(), ChatRequest{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("ChatCompletions() error = %v", err)
+	}
+	if resp.HTTPStatus != http.StatusOK || string(resp.Body) != nonStreamBody {
+		t.Fatalf("response = (%d, %q), want (200, %q)", resp.HTTPStatus, resp.Body, nonStreamBody)
+	}
+
+	stream, err := p.ChatCompletionsStream(context.Background(), ChatRequest{Body: []byte(`{"stream":true}`)})
+	if err != nil {
+		t.Fatalf("ChatCompletionsStream() error = %v", err)
+	}
+	defer stream.Close()
+	body, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	if string(body) != streamBody {
+		t.Fatalf("stream = %q, want %q", body, streamBody)
 	}
 }

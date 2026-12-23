@@ -31,7 +31,7 @@
 | 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 可注册多个 OpenAI Compatible Provider；`model_aliases.provider` 静态选择；默认示例仍仅配置 TokenHub | 配置第二个实际上游并完成两个 Provider 的运行验收；自动 Failover 延后 |
 | 2 | 非流式和 SSE 均能工作 | 部分实现 | `gateway/internal/httpapi/chat_handler.go`；`gateway/internal/modules/provider/tokenhub.go` | 补充真实上游 SSE 首块、结束标记和异常响应测试；不能仅凭代码判定运行通过 |
 | 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage | 验证真实上游取消传播与连接关闭；补齐运行验收 |
-| 4 | 处理上游超时、错误和断开 | 部分实现 | 仅有响应头超时；流式已分类取消、断开和读写失败 | 增加非流式总超时、流式空闲超时、Provider 状态码分类；明确重试边界 |
+| 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败 | 明确重试边界与 Failover；真实上游故障演练 |
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射；`alias.Provider` 未用于选择 Provider | 建立真实路由；记录实际命中渠道；明确默认渠道、优先级和禁用语义 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现 | 保留鉴权；补充 Key 生命周期及租户状态策略；补真实 Redis/多实例验收 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
@@ -65,7 +65,7 @@
 | P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go` | 生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子并限制 `/metrics` 暴露 |
 | P1 | 单 Provider，路由字段未真正生效 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go` | 不满足多 Provider 验收 |
 | P1 | 限流已有真实 Redis 与多实例共享验收，仍缺 Redis 故障注入演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go` | 故障恢复语义仍需运行验证 |
-| P1 | 非流式响应体无总超时，流式无空闲超时 | `gateway/internal/modules/provider/tokenhub.go` | 慢连接长期占用资源 |
+| P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |
 | P1 | 迁移基础流程已在 WSL 验证，失败回滚和校验和冲突仍缺真实数据库证据 | `migrations/run.sh`、`compose.yaml` | 自动化迁移测试和故障演练不足 |
 | P1 | 测试覆盖不足 | 已有模块、契约、HTTP、真实 PostgreSQL/Redis、前端 lint/build、CI 与真实上游 Smoke Test；仍缺端到端浏览器测试 | 关键路径仍缺少端到端 UI 保障 |

@@ -6,8 +6,9 @@
 // body semantics are unchanged. Public DTOs and Provider are aliases of the
 // shared contract in internal/contracts/provider. Upstream failures are
 // returned as *contractprovider.Error with a sanitized Cause for passive error
-// classification; no new error sentinel, timeout parameter or streaming event
-// abstraction is introduced.
+// classification; no new error sentinel or streaming event abstraction is
+// introduced. Non-streaming calls are bounded by a total timeout and streaming
+// bodies by an idle timeout between reads.
 package provider
 
 import (
@@ -24,6 +25,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,13 +41,23 @@ type ChatResponse = contractprovider.ChatResponse
 // Provider is the public upstream chat provider contract implemented by this module.
 type Provider = contractprovider.Provider
 
+const (
+	// DefaultNonStreamTimeout bounds a complete non-streaming upstream call,
+	// including response body reads.
+	DefaultNonStreamTimeout = 60 * time.Second
+	// DefaultStreamIdleTimeout bounds idle time between streaming body reads.
+	DefaultStreamIdleTimeout = 120 * time.Second
+)
+
 // OpenAICompatible implements contractprovider.Provider for any upstream API
 // exposing the OpenAI-compatible /chat/completions interface.
 type OpenAICompatible struct {
-	name    string
-	baseURL string
-	apiKey  string
-	client  *http.Client
+	name              string
+	baseURL           string
+	apiKey            string
+	client            *http.Client
+	nonStreamTimeout  time.Duration
+	streamIdleTimeout time.Duration
 }
 
 // TokenHub is the backwards-compatible name for the OpenAI-compatible provider
@@ -59,13 +71,23 @@ var (
 	_ contractprovider.Provider = (*TokenHub)(nil)
 )
 
-// NewOpenAICompatible creates an OpenAI-compatible provider with the existing
-// header timeout and no overall client timeout so streaming responses can stay
-// open. name is trimmed of surrounding whitespace; baseURL is trimmed of
-// surrounding whitespace and trailing slashes. Both must be non-empty after
-// trimming, and baseURL must parse as a valid http or https URL with a host.
-// Validation errors are plain errors.
+// NewOpenAICompatible creates an OpenAI-compatible provider using the default
+// non-stream total timeout and stream idle timeout. name is trimmed of
+// surrounding whitespace; baseURL is trimmed of surrounding whitespace and
+// trailing slashes. Both must be non-empty after trimming, and baseURL must
+// parse as a valid http or https URL with a host. Validation errors are plain
+// errors.
 func NewOpenAICompatible(name, baseURL, apiKey string) (*OpenAICompatible, error) {
+	return NewOpenAICompatibleWithTimeouts(name, baseURL, apiKey,
+		DefaultNonStreamTimeout, DefaultStreamIdleTimeout)
+}
+
+// NewOpenAICompatibleWithTimeouts creates an OpenAI-compatible provider with
+// explicit non-streaming total timeout and streaming idle timeout. Non-positive
+// durations fall back to DefaultNonStreamTimeout and DefaultStreamIdleTimeout
+// respectively. name and baseURL validation matches NewOpenAICompatible.
+func NewOpenAICompatibleWithTimeouts(name, baseURL, apiKey string,
+	nonStreamTotal, streamIdle time.Duration) (*OpenAICompatible, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("provider name must not be empty")
@@ -82,14 +104,23 @@ func NewOpenAICompatible(name, baseURL, apiKey string) (*OpenAICompatible, error
 	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("provider base URL must be an http or https URL with a host")
 	}
-	return newOpenAICompatible(name, trimmedBaseURL, apiKey), nil
+	if nonStreamTotal <= 0 {
+		nonStreamTotal = DefaultNonStreamTimeout
+	}
+	if streamIdle <= 0 {
+		streamIdle = DefaultStreamIdleTimeout
+	}
+	return newOpenAICompatible(name, trimmedBaseURL, apiKey, nonStreamTotal, streamIdle), nil
 }
 
-func newOpenAICompatible(name, baseURL, apiKey string) *OpenAICompatible {
+func newOpenAICompatible(name, baseURL, apiKey string,
+	nonStreamTotal, streamIdle time.Duration) *OpenAICompatible {
 	return &OpenAICompatible{
-		name:    name,
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
+		name:              name,
+		baseURL:           strings.TrimRight(baseURL, "/"),
+		apiKey:            apiKey,
+		nonStreamTimeout:  nonStreamTotal,
+		streamIdleTimeout: streamIdle,
 		client: &http.Client{
 			// 流式请求不能用 Timeout, 因为不知道客户端要持续多久。
 			// 这里只限制: 如果 30 秒内上游连 Response Header 都没返回，才算超时。
@@ -101,10 +132,11 @@ func newOpenAICompatible(name, baseURL, apiKey string) *OpenAICompatible {
 }
 
 // NewTokenHub creates a TokenHub client with the existing header timeout and
-// no overall client timeout so streaming responses can stay open. Its signature
-// and behavior (including unvalidated baseURL) are unchanged.
+// default non-stream/stream idle timeouts. Its signature and behavior
+// (including unvalidated baseURL) are unchanged.
 func NewTokenHub(baseURL, apiKey string) *TokenHub {
-	return newOpenAICompatible("tokenhub", baseURL, apiKey)
+	return newOpenAICompatible("tokenhub", baseURL, apiKey,
+		DefaultNonStreamTimeout, DefaultStreamIdleTimeout)
 }
 
 // Name implements contractprovider.Provider.
@@ -113,8 +145,13 @@ func (p *OpenAICompatible) Name() string { return p.name }
 // ChatCompletions implements contractprovider.Provider. It sends the caller's
 // Body as-is and returns the raw response body for status < 400; status >= 400
 // and transport errors are returned as *contractprovider.Error whose Cause is
-// sanitized and never contains upstream response body bytes.
+// sanitized and never contains upstream response body bytes. The whole call,
+// including response header and body reads, is bounded by nonStreamTimeout;
+// deadline expiry classifies as KindTimeout while client cancellation remains
+// KindCanceled.
 func (p *OpenAICompatible) ChatCompletions(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.nonStreamTimeout)
+	defer cancel()
 	url := p.baseURL + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		url, bytes.NewReader(req.Body))
@@ -144,17 +181,22 @@ func (p *OpenAICompatible) ChatCompletions(ctx context.Context, req ChatRequest)
 }
 
 // ChatCompletionsStream implements contractprovider.Provider. It adds the
-// streaming Accept header and returns the raw response body for status < 400;
-// the caller owns closing it, and read errors after return are classified by
-// the caller. For status >= 400 it drains and closes the body before returning
-// a sanitized *contractprovider.Error; connection and response header errors
-// are classified the same way as non-streaming transport errors.
+// streaming Accept header and returns an idle-timeout ReadCloser for status
+// < 400; the caller owns closing it, and read errors after return are classified
+// by the caller. There is no total timeout: each Read is bounded by
+// streamIdleTimeout and idle expiry surfaces context.DeadlineExceeded so the
+// caller's classifyStreamReadError maps it to KindTimeout. For status >= 400 it
+// drains and closes the body before returning a sanitized *contractprovider.Error;
+// connection and response header errors are classified the same way as
+// non-streaming transport errors.
 func (p *OpenAICompatible) ChatCompletionsStream(ctx context.Context, req ChatRequest) (
 	io.ReadCloser, error) {
 	url := p.baseURL + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url,
+	upstreamCtx, cancel := context.WithCancel(ctx)
+	httpReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, url,
 		bytes.NewReader(req.Body))
 	if err != nil {
+		cancel()
 		return nil, p.classifyError(ctx, err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
@@ -164,14 +206,68 @@ func (p *OpenAICompatible) ChatCompletionsStream(ctx context.Context, req ChatRe
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
+		cancel()
 		return nil, p.classifyError(ctx, err)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		cancel()
 		return nil, p.httpStatusError(resp.StatusCode, resp.Header)
 	}
-	return resp.Body, nil
+	return newStreamIdleTimeoutReadCloser(resp.Body, p.streamIdleTimeout, cancel), nil
+}
+
+// streamIdleTimeoutReadCloser enforces an idle timeout around each underlying
+// body Read without changing the byte stream or wrapping non-timeout errors.
+// http.NewResponseController only accepts a server-side http.ResponseWriter, so
+// client-side response deadline control is unavailable for *http.Response; the
+// private upstream request context is canceled when a Read stays idle beyond
+// the configured timeout, and the resulting error is normalized to
+// context.DeadlineExceeded for caller-side classification.
+type streamIdleTimeoutReadCloser struct {
+	body     io.ReadCloser
+	idle     time.Duration
+	cancel   context.CancelFunc
+	timedOut atomic.Bool
+}
+
+func newStreamIdleTimeoutReadCloser(body io.ReadCloser, idle time.Duration, cancel context.CancelFunc) io.ReadCloser {
+	return &streamIdleTimeoutReadCloser{body: body, idle: idle, cancel: cancel}
+}
+
+func (r *streamIdleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if r.idle <= 0 {
+		return r.body.Read(p)
+	}
+	// Optional deadline hook for transports whose response body supports it.
+	if dc, ok := r.body.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = dc.SetReadDeadline(time.Now().Add(r.idle))
+	}
+	done := make(chan struct{})
+	timer := time.AfterFunc(r.idle, func() {
+		r.timedOut.Store(true)
+		if r.cancel != nil {
+			r.cancel()
+		}
+		close(done)
+	})
+	n, err := r.body.Read(p)
+	if !timer.Stop() {
+		<-done
+	}
+	if r.timedOut.Load() && err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return n, fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+	}
+	return n, err
+}
+
+func (r *streamIdleTimeoutReadCloser) Close() error {
+	err := r.body.Close()
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return err
 }
 
 // httpStatusError classifies an upstream HTTP status >= 400 without exposing

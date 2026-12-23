@@ -348,3 +348,12 @@
 - 真实 PostgreSQL 用例 `TestProductionBlocksSeededDemoKeyPostgres` 与全量测试（含真实 PostgreSQL/Redis）、vet、build、npm lint/build 通过。
 - 独立 R2 审核：无阻塞；非阻塞收尾项已关闭。
 - 生产环境部署验收与多实例共享会话设计仍未执行。
+
+## 27. Provider 超时加固证据（2026-12-24）
+
+- 非流式总超时默认 60s（`PROVIDER_NON_STREAM_TIMEOUT`，上限 30m），覆盖响应头与响应体读取；自有超时归 `KindTimeout`，客户端取消仍归 `KindCanceled`。
+- 流式空闲超时默认 120s（`PROVIDER_STREAM_IDLE_TIMEOUT`，上限 30m），每次 Read 重置计时器；到期取消上游请求并将错误归一化为 `context.DeadlineExceeded`，经 inference 归为 `KindTimeout`。
+- `NewOpenAICompatibleWithTimeouts` 保持既有构造签名不变；`main.newProviderRegistryWithTimeouts` 注入配置值。
+- httptest 覆盖慢响应体、客户端取消、流式 chunk 空闲超时、字节流透传、默认回退与非法配置。
+- 主工作区全量测试（含真实 PostgreSQL/Redis 与 `PROVIDER_REAL_UPSTREAM=1` 真实上游 Smoke Test）、vet、build 通过。
+- 独立审核：无阻塞；低概率边界竞态（到期瞬间收到数据后继续读）已通过 ReadCloser 级 `timedOut` 标记修复。

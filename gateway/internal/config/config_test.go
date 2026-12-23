@@ -28,6 +28,8 @@ func clearProviderEnv(t *testing.T) {
 		"REDIS_PASSWORD",
 		"RATE_LIMIT_RPM",
 		"RATE_LIMIT_TIMEOUT",
+		"PROVIDER_NON_STREAM_TIMEOUT",
+		"PROVIDER_STREAM_IDLE_TIMEOUT",
 	} {
 		t.Setenv(key, "")
 	}
@@ -492,6 +494,73 @@ func TestLoadAdminSessionTTL(t *testing.T) {
 				t.Fatalf("Load() error = %q, want ADMIN_SESSION_TTL", err.Error())
 			}
 		})
+	}
+}
+
+func TestLoadProviderTimeouts(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		clearProviderEnv(t)
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.ProviderNonStreamTimeout != 60*time.Second {
+			t.Fatalf("ProviderNonStreamTimeout = %v, want 60s", cfg.ProviderNonStreamTimeout)
+		}
+		if cfg.ProviderStreamIdleTimeout != 120*time.Second {
+			t.Fatalf("ProviderStreamIdleTimeout = %v, want 120s", cfg.ProviderStreamIdleTimeout)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		env  string
+		raw  string
+		want time.Duration
+	}{
+		{name: "non stream custom", env: "PROVIDER_NON_STREAM_TIMEOUT", raw: "45s", want: 45 * time.Second},
+		{name: "non stream padded", env: "PROVIDER_NON_STREAM_TIMEOUT", raw: " 2m30s ", want: 150 * time.Second},
+		{name: "non stream max", env: "PROVIDER_NON_STREAM_TIMEOUT", raw: "30m", want: 30 * time.Minute},
+		{name: "non stream blank", env: "PROVIDER_NON_STREAM_TIMEOUT", raw: "   ", want: 60 * time.Second},
+		{name: "stream custom", env: "PROVIDER_STREAM_IDLE_TIMEOUT", raw: "90s", want: 90 * time.Second},
+		{name: "stream padded", env: "PROVIDER_STREAM_IDLE_TIMEOUT", raw: " 3m ", want: 3 * time.Minute},
+		{name: "stream max", env: "PROVIDER_STREAM_IDLE_TIMEOUT", raw: "30m", want: 30 * time.Minute},
+		{name: "stream blank", env: "PROVIDER_STREAM_IDLE_TIMEOUT", raw: "   ", want: 120 * time.Second},
+	} {
+		t.Run("valid "+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv(tc.env, tc.raw)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			got := cfg.ProviderNonStreamTimeout
+			if tc.env == "PROVIDER_STREAM_IDLE_TIMEOUT" {
+				got = cfg.ProviderStreamIdleTimeout
+			}
+			if got != tc.want {
+				t.Fatalf("%s = %v, want %v", tc.env, got, tc.want)
+			}
+		})
+	}
+
+	for _, env := range []string{"PROVIDER_NON_STREAM_TIMEOUT", "PROVIDER_STREAM_IDLE_TIMEOUT"} {
+		for _, raw := range []string{"0s", "-1s", "60", "abc", "30m1s", "31m", "999h"} {
+			t.Run("invalid "+env+"="+raw, func(t *testing.T) {
+				clearProviderEnv(t)
+				t.Setenv(env, raw)
+
+				cfg, err := Load()
+				if err == nil {
+					t.Fatalf("Load() = %+v, nil; want error", cfg)
+				}
+				if !strings.Contains(err.Error(), env) {
+					t.Fatalf("Load() error = %q, want %q", err.Error(), env)
+				}
+			})
+		}
 	}
 }
 

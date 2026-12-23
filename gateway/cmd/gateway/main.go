@@ -26,16 +26,17 @@ import (
 
 var _ facts.Transactor = (*store.Store)(nil)
 
-// newProviderRegistry builds the startup provider registry from configured
-// providers. Construction and registration errors are returned to main so
-// startup fails explicitly instead of serving with a missing provider.
-func newProviderRegistry(providers []config.ProviderConfig) (*provider.Registry, error) {
+// newProviderRegistryWithTimeouts builds the startup provider registry from
+// configured providers using the configured timeout budgets. Construction and
+// registration errors are returned to main so startup fails explicitly instead
+// of serving with a missing provider.
+func newProviderRegistryWithTimeouts(providers []config.ProviderConfig, nonStreamTotal, streamIdle time.Duration) (*provider.Registry, error) {
 	if len(providers) == 0 {
 		return nil, fmt.Errorf("no providers configured")
 	}
 	reg := provider.NewRegistry()
 	for _, pc := range providers {
-		p, err := provider.NewOpenAICompatible(pc.Name, pc.BaseURL, pc.APIKey)
+		p, err := provider.NewOpenAICompatibleWithTimeouts(pc.Name, pc.BaseURL, pc.APIKey, nonStreamTotal, streamIdle)
 		if err != nil {
 			return nil, fmt.Errorf("create provider %q: %w", pc.Name, err)
 		}
@@ -44,6 +45,10 @@ func newProviderRegistry(providers []config.ProviderConfig) (*provider.Registry,
 		}
 	}
 	return reg, nil
+}
+
+func newProviderRegistry(providers []config.ProviderConfig) (*provider.Registry, error) {
+	return newProviderRegistryWithTimeouts(providers, 0, 0)
 }
 
 var _ contractinference.ProviderResolver = (*provider.Registry)(nil)
@@ -100,7 +105,7 @@ func main() {
 	}
 	ctx := context.Background()
 
-	registry, err := newProviderRegistry(cfg.Providers)
+	registry, err := newProviderRegistryWithTimeouts(cfg.Providers, cfg.ProviderNonStreamTimeout, cfg.ProviderStreamIdleTimeout)
 	if err != nil {
 		log.Fatalf("provider registry: %v", err)
 	}
