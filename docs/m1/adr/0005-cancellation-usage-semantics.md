@@ -4,7 +4,7 @@
 **提出日期：** 2026-12-22
 **确认日期：** 2026-12-22
 **对应决策：** D-06
-**实施状态：** 未实施
+**实施状态：** 部分实施（D-11 确认 M1 采用零迁移方案 1，以 `request_logs.status='error' + error_code='client_cancelled'` 与 `usage_events.usage_source` 等价表达；独立 `cancelled` 终态与 `usage_status` 列延后到 M2/M3，见 `streaming-facts-design.md` §12）
 
 ## 1. 背景
 
@@ -69,3 +69,10 @@
 - 确认人：项目负责人。
 - 确认日期：2026-12-22。
 - 补充说明：通过交互式决策确认；尚未授权直接执行数据库迁移。
+
+## 8. M1 实施对齐记录（2026-12-24，D-11）
+
+本 ADR 的方案 C 方向不变；M1 物理存储按 `docs/m1/decisions.md` D-11 与 `docs/m1/streaming-facts-design.md` §10/§12 确认采用零迁移方案 1，不新增 `cancelled` 终态与 `usage_status` 列：
+
+- 取消记录为 `request_logs.status='error'`、`error_code='client_cancelled'`，计入 `success_rate` 分母但不计成功；已确认合法 Usage 保留为 `usage_source='actual'`，未收到为 `unknown`，非法为 `invalid`。
+- 独立 `cancelled` 终态、`usage_status` 列及 §6.4 的取消分母口径复核明确延后到 M2/M3；本对齐不视为 ADR-0005 完整实施完成。

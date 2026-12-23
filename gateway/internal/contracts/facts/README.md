@@ -15,7 +15,7 @@
 ## 2. 兼容性
 
 - `Request` / `Result` / `Usage` 的字段名、类型与顺序与 `internal/modules/facts` 原导出 API 一致；提供方现已将这些类型及 `Service`、`ErrFactConflict` 改为本契约的别名，双方使用同一类型与同一哨兵。
-- `FinalizeStream(ctx, Request, Result) error` 复用现有 DTO，不新增流式 DTO、列或 HTTP Schema；依据 `docs/m1/streaming-facts-design.md` §10，第一阶段零迁移（不新增 `stream` / `ttft_ms` / `error_type` / `usage_status` 列，分析字段留待后续 005）。
+- `FinalizeStream(ctx, Request, Result) error` 复用现有 DTO，不新增流式 DTO、列或 HTTP Schema；依据 `docs/m1/streaming-facts-design.md` §10、§12 与 `docs/m1/decisions.md` D-11，M1 确认零迁移方案 1（不新增 `stream` / `ttft_ms` / `error_type` / `usage_status` 列，分析字段与方案 2 延后到 M2/M3）。
 - 取消口径：客户端取消落库为 `request_logs.status='error'`、`error_code='client_cancelled'`；取消计入 `success_rate` 分母但不计成功。`usage_events.status='success'` 仅表示事实行写入成功，不表示请求成功。
 - 最终化上下文由提供方负责：10 秒有界、脱离调用方取消；最终化失败只记录结构化日志、指标和告警，不自动重试、不 fail-stop。首包前失败返回 500，首包后不得改变已发送的 HTTP 状态；SSE 中断仅关闭连接，不新增 SSE 错误事件、不伪造 `[DONE]`。
 - `ErrFactConflict` 文本保持 `request facts conflict with an existing terminal record`；调用方用 `errors.Is(err, contractfacts.ErrFactConflict)` 判断。流式最终化不新增错误分类或哨兵。

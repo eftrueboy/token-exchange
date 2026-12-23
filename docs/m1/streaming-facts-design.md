@@ -354,7 +354,7 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 - **主控窗口已执行并通过**：`go -C gateway test ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`，以及真实 PostgreSQL 测试复验。
 - **本集成窗口定向验证**：`go -C gateway test -count=1 ./internal/httpapi/...` PASS；`go -C gateway vet ./internal/httpapi/...` PASS。
 - 流式单元/HTTP 测试（当前代码中的实际名称）：`gateway/internal/modules/inference/service_test.go` 的 `TestStreamSuccess`、`TestStreamPreFirstChunkCancellation`、`TestStreamCancelDuringProviderCall`、`TestStreamCancelAfterProviderReturnsStream`、`TestStreamPreFirstChunkUpstreamError`、`TestStreamPreFirstChunkFinalizationFailure`、`TestStreamClientCancellationRetainsActualUsage`、`TestStreamWriteFailureRetainsUsage`、`TestStreamReadError`、`TestStreamUsageChunkPriority`、`TestStreamFinalizationFailureAfterHeaders`、`TestStreamTerminalErrorWithFinalizationFailureAfterHeaders`、`TestStreamPreFirstChunkOutcomeFacts`，`gateway/internal/httpapi/stream_test.go` 的 `TestStreamSuccessForwardsVerbatim`、`TestStreamPreFirstChunkErrorMapping`、`TestStreamAfterStartNeverWritesHTTPErrorStatus`，以及 `gateway/cmd/gateway/streaming_facts_regression_test.go` 的 `TestStreamingFactsHTTPRegressionPostgres`（HTTP 级流式事实回归）。原 `TestStreamFacts*` 为重构前历史命名，现已不存在。
-- 主控已执行并通过：`modules/facts/postgres_test.go` 的 4 个 `FinalizeStream` 并发/回滚/竞争用例与 HTTP 级流式事实回归，见 `docs/m1/test-plan.md` §32。仍未执行/未批准：进程退出收敛、方案 1/2 与 `contracts/facts.Service` 扩展申请、R2 独立审核与人工批准。
+- 主控已执行并通过：`modules/facts/postgres_test.go` 的 4 个 `FinalizeStream` 并发/回滚/竞争用例与 HTTP 级流式事实回归，见 `docs/m1/test-plan.md` §32。仍未执行/未批准：进程退出收敛、004 生产迁移窗口、R2 独立审核与人工批准；方案 1 与 `contracts/facts.Service` 的 `FinalizeStream` 扩展已于 2026-12-24 经 D-11 复核确认（见 §12）。
 
 ### 11.3 残留风险与未解决事项
 
@@ -362,3 +362,10 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 - 客户端取消时 `http.Flusher.Flush()` 无错误返回值，无法独立捕获 flush 失败；写失败以 `w.Write` 返回为准。
 - 非取消的首包前失败 `error_code` 为 `upstream_transport_error`；调用期间取消为 `client_cancelled`。Provider 未暴露上游状态码，`upstream_http_error`/`upstream_timeout` 细分延后（第 10 节第 5 项）。
 - 并发与故障注入测试、004 唯一索引生产预检与演练、R2 独立交叉审核和人工批准仍由主控统一验收；未满足前不得上线。
+
+## 12. 2026-12-24 方案 1/2 决策复核与文档对齐（D-11）
+
+- 负责人复核确认：M1 继续采用 **方案 1（零迁移）**，与 §10 已批准边界一致；取消口径沿用 §10 第 2 项——`request_logs.status='error'`、`error_code='client_cancelled'`，计入 `success_rate` 分母但不计成功；`usage_events.usage_source` 保持 `actual`/`unknown`/`invalid`，已确认合法 Usage 在取消后仍保留。
+- **方案 2（新增迁移 005）明确延后到 M2/M3** 计量计费阶段，本轮不创建 005、不新增 `stream`/`ttft_ms`/`error_type`/`usage_status` 列、不增加 CHECK 约束、不改主键与历史数据。
+- 已知差距（不得描述为已实现）：`docs/m1/adr/0005-cancellation-usage-semantics.md`（D-06）要求的独立 `cancelled` 终态与路线图 §4.2 G 要求的 `error_type`/`first_token_latency`/`stream`/`usage_status` 观测字段，在 M1 以 `request_logs.error_code` 与 `usage_events.usage_source` 等价表达；Admin 总览当前不展示按 `error_code` 的取消率细分与 TTFT。
+- 对应决策记录：`docs/m1/decisions.md` D-11。仍未批准事项不变：流式中途进程退出收敛/fail-stop、004 生产迁移维护窗口、R2 独立交叉审核与人工批准。

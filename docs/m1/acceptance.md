@@ -60,7 +60,7 @@
 
 | 优先级 | 问题 | 证据 | 主要影响 |
 |---|---|---|---|
-| P0 | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化 | 已披露的残余风险；完整启动收敛仍延后 |
+| P0 | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化；方案 1 零迁移已由 D-11 确认，方案 2 延后到 M2/M3 | 已披露的残余风险；完整启动收敛/fail-stop 仍待批准 |
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
 | P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go`、`compose.yaml` | Compose 已绑定 `127.0.0.1:18090` 限制 `/metrics` 仅本机可达；生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子，并在反向代理层限制 `/metrics` 暴露来源 |
 | P1 | 双 Provider 静态路由已运行验收；ADR-0004 方案 B 完整数据模型与第二个商业上游凭据仍缺 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go`、`gateway/cmd/gateway/multi_provider_runtime_test.go` | 不满足方案 B 完整模型；默认示例仍仅配置 TokenHub 商业凭据 |
@@ -71,6 +71,7 @@
 | P1 | 测试覆盖不足 | 已有模块、契约、HTTP、真实 PostgreSQL/Redis、前端 lint/build、CI 与真实上游 Smoke Test；仍缺端到端浏览器测试 | 关键路径仍缺少端到端 UI 保障 |
 | P2 | Admin 聚合直接转换原始 Usage JSON | `gateway/internal/modules/adminapi/postgres.go` | 异常 Usage 可能导致接口 500 |
 | P2 | Playground SSE 边界、失败上下文、价格 rowKey 问题 | `web/src/pages/PlaygroundPage.tsx`、`web/src/pages/ModelsPage.tsx` | 交互和展示错误 |
+| P2 | 流式分析字段未落库（无 `stream`/`ttft_ms`/`error_type`/`usage_status` 列） | `docs/m1/decisions.md` D-11、`docs/m1/streaming-facts-design.md` §12 | M1 仅以 `error_code` 与 `usage_source` 等价表达；Admin 不直接展示取消率与 TTFT，方案 2 延后到 M2/M3 |
 
 ## 5. 设计冲突与待确认决策
 
@@ -86,8 +87,9 @@
 | D-06 | 流式取消的计量语义 | 取消后仍可能已消耗上游 Token | 区分请求状态与 Usage 状态；取消不等于用量未知，也不等于成功 | 已确认，2026-12-22 |
 | D-07 | Redis 使用范围 | M1 用于基础 RPM 限流 | 已确认：M1 接入 Redis，2026-12-23 |
 | D-08 | 管理端登录方案 | 当前共享静态 Token，前端持久化 | 短期会话与 HttpOnly Cookie 为优先方案，过渡方案另行确认 | 已确认，2026-12-24：短期会话 + HttpOnly Cookie，不建设完整 RBAC |
+| D-11 | 流式事实 Schema 与取消口径 | 方案 1（零迁移，`error_code` + `usage_source`）或方案 2（迁移 005 与 CHECK） | M1 沿用方案 1，方案 2 延后到 M2/M3 | 已确认，2026-12-24：方案 1；取消计入 `success_rate` 分母但不计成功 |
 
-决策记录见 `docs/m1/adr/README.md`。D-01～D-10 均已确认方向；具体 R2 事实模型与生产迁移仍须按各自审批执行，不得将 M1 标记为验收完成。
+决策记录见 `docs/m1/adr/README.md`。D-01～D-11 均已确认方向；具体 R2 事实模型与生产迁移仍须按各自审批执行，不得将 M1 标记为验收完成。
 
 ## 6. 推荐执行顺序
 
