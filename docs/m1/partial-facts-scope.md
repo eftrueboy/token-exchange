@@ -68,16 +68,38 @@ go -C gateway vet ./...
 - Usage 归一化测试通过。
 - 5 个 PostgreSQL 集成测试已在本地 PostgreSQL 实际执行并通过，覆盖事务回滚、并发幂等、唯一约束、事实写入和契约冲突识别。
 - 模块已通过 `contracts/facts.Service` 集成到非流式 `httpapi`，旧 `store/facts.go`、`usage.go` 及旧测试已移除。
+- 新增 `migrations/preflight/004_usage_idempotency_preflight.sql`，用于重复键与索引定义预检。
+- 新增 `migrations/rehearse_004.sh` 与 `gateway/internal/store/migration_004_test.go`，在随机临时 schema 演练空库升级、重复执行和重复数据失败。
 - 真实迁移执行器、生产迁移预检与维护窗口演练仍未执行；集成测试在随机临时 schema 中应用 001～004。
 
 待执行：
 
 ```sh
 TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' \
-  go -C gateway test -v ./internal/modules/facts
+  go -C gateway test -v ./internal/store -run TestMigration004
 ```
 
-测试会创建并删除随机命名的 `fact_test_*` 临时 schema，不使用现有业务 schema。必须在可丢弃测试库中执行，并确认账户具有创建 schema 和 `pgcrypto` 扩展的权限。
+测试会创建并删除随机命名的 `migration_004_test_*` 临时 schema，不使用现有业务 schema。必须在可丢弃测试库中执行，并确认账户具有创建 schema 和 `pgcrypto` 扩展的权限。
+
+### 5.1 004 临时库演练结果（2026-12-23）
+
+- 空库升级：001～003 → 迁移前预检 → 004 → 迁移后预检 → 重复执行 004，全部通过。
+- 索引校验：唯一、有效、非部分索引，列顺序为 `request_id, attempt_id, event_type`。
+- 重复数据：004 返回唯一索引创建失败，预检返回明确 `004 preflight failed`。
+- 全量 Go 测试、vet、build：退出码 0。
+- 生产数据库：未执行，仍须完成下方清单。
+
+### 5.2 生产上线检查清单
+
+1. 确认目标数据库与备份可恢复。
+2. 停止 Gateway 写入，确认无活跃非流式最终化。
+3. 在目标 schema 执行 `004_usage_idempotency_preflight.sql`。
+4. 确认重复键数量为 0；若非 0，停止并按批准的数据修复流程处理。
+5. 确认索引不存在，或已存在且列定义、唯一性、有效性和非部分属性符合预检。
+6. 在维护窗口应用 004，记录迁移版本与校验和。
+7. 再次执行预检，确认索引实际建立。
+8. 部署新二进制并执行健康检查、非流式请求与 Admin 查询验收。
+9. 若新二进制异常，可回退旧二进制；无需回退 004。
 
 ## 6. 独立审核与合并条件
 

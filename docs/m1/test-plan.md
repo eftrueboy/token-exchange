@@ -318,3 +318,12 @@
 - 真实 TokenHub 流式：SSE 包含 `data:` 与 `[DONE]`，执行通过。
 - 请求使用最小 `max_tokens=1`，30 秒上下文超时，不输出 API Key。
 - 独立审核：无代码阻塞。
+
+## 24. 004 迁移预检与演练证据（2026-12-23）
+
+- 新增 `migrations/preflight/004_usage_idempotency_preflight.sql`：重复键、索引唯一性、有效性、非部分属性和三列顺序校验。
+- 新增 `migrations/rehearse_004.sh` 与 `gateway/internal/store/migration_004_test.go`。
+- 真实 PostgreSQL 临时 schema 演练通过：迁移前预检、004 升级、后置预检、重复执行、重复数据失败。
+- 主工作区全量测试、vet、build 通过；`sh -n` 通过。
+- 独立审核：无代码阻塞。
+- 生产数据库迁移未执行，上线前仍须按 `partial-facts-scope.md` 清单完成备份、停写、预检、维护窗口和验收。
