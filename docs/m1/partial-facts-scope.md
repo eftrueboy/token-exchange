@@ -101,6 +101,82 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 8. 部署新二进制并执行健康检查、非流式请求与 Admin 查询验收。
 9. 若新二进制异常，可回退旧二进制；无需回退 004。
 
+### 5.3 004 预检演练与维护窗口执行单（2026-12-24）
+
+**本地真实 PostgreSQL 17 已验证（`TEST_DATABASE_URL` 门控，独立随机 schema，不触碰生产库）**
+
+- `gateway/internal/store/migration_004_test.go` 共 5 个用例全部 PASS（`-count=3` 重复稳定）：
+  - `TestMigration004RehearsalEmptyAndRepeat`：空库应用 004、重复执行、唯一索引定义有效。
+  - `TestMigration004RehearsalDuplicateFails`：重复 `usage_events` 键使 004 与预检均失败。
+  - `TestMigration004PreflightValidatesIndexDefinition`：非唯一、部分索引、列顺序错误三种非法索引定义均被 `004 preflight failed: unique index definition is invalid` 拒绝；索引不存在（迁移前）与恢复为合法定义后预检通过。
+  - `TestMigration004PreflightReportsDuplicateGroups`：预检首条查询直接返回 `duplicate_groups`，`0` 通过、`1` 时明确抛错。
+  - `TestMigration004CreateIndexBlocksOnActiveWrites`：轮询 `pg_stat_activity` 确认 004 的 `CREATE UNIQUE INDEX` 真正进入 `wait_event_type='Lock'` 后，才提交此前持有 `usage_events` 写锁的事务；重复 3 次观测到阻塞等待 `9.2ms～10.7ms`、提交后建索引耗时 `9.0ms～9.8ms`（10,000 行样本）。此结果从运行层面证明 §5.2 第 2 步「停止 Gateway 写入」为必要条件。
+- 锁语义：004 使用普通 `CREATE UNIQUE INDEX`，需 `SHARE` 锁，与 `ROW EXCLUSIVE` 写锁冲突；停写期间读请求仍可继续，但写入会等待索引建完。窗口耗时应按生产 `usage_events` 实际行数放大并留足缓冲。
+
+**目标库执行单（由负责人在批准窗口内执行；`<...>` 为环境占位符，勿写入真实凭据）**
+
+```sh
+# 统一连接参数：所有步骤共用同一角色、SSL 与单 schema 的 search_path，避免回退 public。
+# 凭据通过 PGPASSFILE（chmod 600，格式 host:port:database:user:password）或 PGSERVICE 提供，
+# 不在命令行或 shell 历史中出现密码。
+export PGHOST=<host> PGPORT=<port> PGUSER=<user> PGDATABASE=<db> PGSSLMODE=<mode>
+export PGPASSFILE=<pgpass_file>
+export PGOPTIONS="-c search_path=<target_schema>"
+
+# 0) 备份确认：备份文件标识与恢复演练记录由 DBA 事前确认（本地环境无 pg_dump，未演练）
+#    断言目标 schema、usage_events 表与 001～003 已应用前提，防止静默落到 public 或重放 001～003：
+psql -X -v ON_ERROR_STOP=1 -c \
+  "SELECT current_schema() AS target_schema, to_regclass('usage_events') AS usage_events, \
+          (SELECT array_agg(version ORDER BY version) FROM schema_migrations) AS applied_versions;"
+# 判据：target_schema = <target_schema>、usage_events 非 NULL、
+#       applied_versions 包含 001_init、002_api_keys、003_admin_indexes，否则立即中止。
+
+# 1) 停止 Gateway 写入（停止新请求并等待在途最终化结束），确认无活跃写事务：
+psql -X -v ON_ERROR_STOP=1 -c \
+  "SELECT pid, backend_type, application_name, usename, state, wait_event_type, xact_start, query \
+   FROM pg_stat_activity \
+   WHERE datname = current_database() AND pid <> pg_backend_pid() \
+     AND backend_type = 'client backend' \
+     AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)');"
+# 判据：无 Gateway 角色/application_name 的 active 或 idle in transaction 写事务。
+# 注意：非超级用户查看他人会话时 query 可能显示 <insufficient privilege>，需由 DBA 复核。
+
+# 2) 前置预检（PGOPTIONS 已固定目标 schema）：
+psql -X -v ON_ERROR_STOP=1 -f migrations/preflight/004_usage_idempotency_preflight.sql
+# 判据：duplicate_groups = 0；未出现 "004 preflight failed"；
+#       索引不存在，或已存在且唯一/有效/非部分/列顺序为 (request_id, attempt_id, event_type)。
+
+# 3) 应用 004（run.sh 会用 POSTGRES_USER/POSTGRES_DB 覆盖 PGUSER/PGDATABASE，
+#    因此这里必须显式传与上方 PGUSER/PGDATABASE 相同的值；PGOPTIONS/PGHOST/PGPORT/PGSSLMODE/PGPASSFILE 由 psql 继承）：
+POSTGRES_USER=<user> POSTGRES_DB=<db> MIGRATIONS_DIR=<migrations_dir> sh migrations/run.sh
+# 判据：输出 "Apply 004_usage_idempotency" 与 "Migrations completed"，无 "Migration checksum mismatch"；
+#       运行前后 current_schema() 均为 <target_schema>。
+
+# 4) 后置预检、索引实际存在断言与版本/校验和核验：
+psql -X -v ON_ERROR_STOP=1 -f migrations/preflight/004_usage_idempotency_preflight.sql
+psql -X -v ON_ERROR_STOP=1 -c \
+  "SELECT i.indisunique AND i.indisvalid AND i.indpred IS NULL AS index_ok \
+   FROM pg_index i WHERE i.indexrelid = to_regclass(quote_ident(current_schema()) || '.uq_usage_events_request_attempt_type');"
+psql -X -v ON_ERROR_STOP=1 -c \
+  "SELECT version, checksum, applied_at FROM schema_migrations WHERE version = '004_usage_idempotency';"
+# 判据：duplicate_groups = 0；index_ok = t（非空单行，且前置预检输出包含该索引定义）；
+#       schema_migrations 有且仅有一条 004 记录。
+
+# 5) 部署新二进制并做健康检查、非流式请求与 Admin 查询验收（见 docs/m1/test-plan.md）。
+```
+
+**批准与回滚条件**
+
+| 项目 | 内容 |
+|---|---|
+| 批准窗口 | 待负责人填写（日期、起止时间、预计停写时长） |
+| 目标库与 schema | 待负责人填写；备份标识与恢复演练结果须事前确认 |
+| 执行人 / 复核人 | 待负责人填写 |
+| 中止条件 | 目标 schema/表断言失败、前置预检 `duplicate_groups > 0`、索引定义非法、存在未停止的写事务、checksum 冲突、迁移报错 |
+| 中止后处理 | 004 在单事务内回滚，无 004 版本记录，不删除或合并历史行；按批准的数据修复流程处理重复键后重开窗口（`run.sh` 事务外创建的空 `schema_migrations` 表可保留） |
+| 上线异常回滚 | 回退旧二进制即可，无需回退 004（索引对旧二进制兼容） |
+| 尚未执行 | 生产库预检、备份恢复演练、生产 004 应用、新二进制上线；本环境无生产库访问与窗口批准 |
+
 ## 6. 独立审核与合并条件
 
 - 第一轮独立审核发现 Admin 聚合溢出、数据库错误吞掉、冲突字段不完整，已修复。

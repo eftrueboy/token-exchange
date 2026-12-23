@@ -425,3 +425,13 @@
 - 本地真实 PostgreSQL 17 + 真实 TokenHub（模型 `hy4`）执行定向演练 3/3 PASS；全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。独立只读审核发现并闭环了失败输出凭据泄露、取消读取路径、超时分类证据与 4xx 健康阈值有效性 4 项问题。
 - GitHub Actions `51435636211`（提交 `aa269f5`）：`backend` 与 `race` 均 `completed/success`，Linux/真实 PostgreSQL 17 与 Redis 7 下竞态检测通过，真实上游门控用例在 CI 中按预期跳过。
 - 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；真实上游流式中途断开传播；第二个商业上游凭据 `PROVIDER_B_*`。
+
+## 34. 004 生产迁移预检演练与维护窗口执行单（2026-12-24）
+
+- `gateway/internal/store/migration_004_test.go` 在真实 PostgreSQL 17 的独立随机 schema 中新增 3 个用例并全部通过（`-count=3` 重复稳定）：
+  - `TestMigration004PreflightValidatesIndexDefinition`：覆盖非唯一、部分索引、列顺序错误三种非法定义均被 `004 preflight failed: unique index definition is invalid` 拒绝；索引不存在与恢复合法定义后预检通过。
+  - `TestMigration004PreflightReportsDuplicateGroups`：直接执行预检首条查询断言 `duplicate_groups` 为 `0`/`1`，重复键时预检显式抛错。
+  - `TestMigration004CreateIndexBlocksOnActiveWrites`：轮询 `pg_stat_activity` 确认 `CREATE UNIQUE INDEX` 进入 `wait_event_type='Lock'`（消除固定 sleep 的假通过），随后提交持有 `usage_events` 写锁的事务；10,000 行样本提交后建索引耗时 `9.0ms～9.8ms`，观测到阻塞等待 `9.2ms～10.7ms`，运行层面证明 §5.2 停写步骤为必要条件。
+- `docs/m1/partial-facts-scope.md` §5.3 补充目标库执行单：统一 `PG*` 与单 schema `PGOPTIONS`、目标 schema/001～003 已应用前提断言、活跃写事务检查、`run.sh` 显式 `POSTGRES_USER`/`POSTGRES_DB`（避免覆盖 `PGUSER`/`PGDATABASE`）、后置 `index_ok` 与 `schema_migrations` 核验、`PGPASSFILE`/`PGSERVICE` 凭据隔离、中止与回滚判据、审批签字栏。
+- 定向 `-count=3`、全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 全部通过（退出码 0）；独立只读审核两轮，闭环锁等待确定性、`run.sh` 连接参数覆盖、search_path 回退 public、索引缺失断言与耗时口径问题。
+- 未执行：生产库预检、备份恢复演练、生产 004 应用与新二进制上线；本环境无生产库访问与维护窗口批准（本地亦无 `pg_dump`/`psql`）。
