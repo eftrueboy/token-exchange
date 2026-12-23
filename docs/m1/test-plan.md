@@ -357,3 +357,13 @@
 - httptest 覆盖慢响应体、客户端取消、流式 chunk 空闲超时、字节流透传、默认回退与非法配置。
 - 主工作区全量测试（含真实 PostgreSQL/Redis 与 `PROVIDER_REAL_UPSTREAM=1` 真实上游 Smoke Test）、vet、build 通过。
 - 独立审核：无阻塞；低概率边界竞态（到期瞬间收到数据后继续读）已通过 ReadCloser 级 `timedOut` 标记修复。
+
+## 28. Redis 故障注入与恢复证据（2026-12-24）
+
+- 新增 `TEST_REDIS_ADDR` 门控用例 `TestRateLimitRealRedisFaultInjectionFailOpenAndRecovery`：通过仅监听 `127.0.0.1` 随机端口的 TCP 代理接入真实 Redis，验证限流后端不可用与恢复。
+- 初始请求 200 并进入推理；第二次请求 429、`rate_limit_error`、正整数 `Retry-After` 且不进入推理。
+- 停止代理后请求 200 且进入推理（fail-open），`Retry-After` 为空，`gateway_rate_limit_checks_total{result=error}` 立即 +1；日志记录 `event=rate_limit_backend_error backend=redis fail_mode=fail_open`。
+- 同端口重启代理后，既有 Redis 客户端无需重启网关即沿用原计数返回 429 与正整数 `Retry-After`；`allowed` +1、`limited` +2、`error` +1。
+- 本地 Redis 7 执行 `-count=5` 稳定通过；全量 `go test ./...`、`go vet ./...`、`go build ./...`、`git diff --check` 通过。
+- 独立审核：无阻塞；已补齐 fail-open 无 `Retry-After`、恢复后正整数 `Retry-After` 断言，代理仅绑定 loopback，并消除 accept/conn 生命周期竞态与 copy goroutine 残留。
+- 未执行 `-race`（环境缺少 gcc）；故障注入不覆盖 Redis 主备切换或集群哨兵场景。
