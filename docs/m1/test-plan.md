@@ -153,7 +153,7 @@
 | 静态代码审查 | 已完成，见 `acceptance.md` |
 | Go 基线单元测试 | `go -C gateway test ./...`，退出码 0；`httpapi` 和 `provider` 包通过，共 10 个测试 |
 | Go 静态检查 | `go -C gateway vet ./...`，退出码 0 |
-| Go 竞态测试 | 未执行：`CGO_ENABLED=0`，且环境无 gcc，无法启用 race detector |
+| Go 竞态测试 | 历史未执行：`CGO_ENABLED=0`，且环境无 gcc；已由 CI 独立 `race` job 补齐，见 §29 |
 | 迁移脚本语法 | `sh -n migrations/run.sh`，退出码 0 |
 | 迁移执行器模拟测试 | 最终通过：首次执行、重复执行、校验和不匹配、psql 失败传播；psql 为 Mock，不代表真实 SQL 验证 |
 | 模拟测试过程 | 测试工具先后遇到 Windows Python 别名、Mock 校验和固定值、MSYS 路径转换问题；修正测试工具后通过。另修复了执行器未映射 `PGUSER`/`PGDATABASE` 的实际问题并复验 |
@@ -367,3 +367,10 @@
 - 本地 Redis 7 执行 `-count=5` 稳定通过；全量 `go test ./...`、`go vet ./...`、`go build ./...`、`git diff --check` 通过。
 - 独立审核：无阻塞；已补齐 fail-open 无 `Retry-After`、恢复后正整数 `Retry-After` 断言，代理仅绑定 loopback，并消除 accept/conn 生命周期竞态与 copy goroutine 残留。
 - 未执行 `-race`（环境缺少 gcc）；故障注入不覆盖 Redis 主备切换或集群哨兵场景。
+
+## 29. CI Go 竞态检测证据（2026-12-24）
+
+- `.github/workflows/ci.yml` 新增独立 `race` job：`runs-on: ubuntu-latest`（自带 gcc）、`CGO_ENABLED=1`，使用 PostgreSQL 17 与 Redis 7 Service 执行迁移后运行 `go test -race -count=1 ./...`。
+- 原 `backend` job 保持 `CGO_ENABLED=0` 与静态构建，不受影响；生产 `gateway/Dockerfile` 仍为 `CGO_ENABLED=0`。
+- GitHub Actions `51424124628`（提交 `47cb651`）：`backend` 与 `race` 两个 job 均 `completed/success`，`Go race tests` 步骤通过，覆盖真实 PostgreSQL/Redis 集成用例与 Redis 故障注入用例。
+- 本地 Windows 环境仍缺少 gcc，未在本机执行 `-race`；竞态验证以 CI 证据为准。

@@ -143,7 +143,7 @@ go -C gateway vet ./...
 - `go -C gateway test -v ./internal/modules/provider/...`：PASS，35 个顶层测试（含 2 个默认跳过的 `PROVIDER_REAL_UPSTREAM=1` 门控测试），无失败。
 - `go -C gateway test ./...`：PASS，退出码 0，所有包测试通过。
 - `go -C gateway vet ./...`：PASS，退出码 0。
-- `-race` 测试未执行：`go -C gateway test -race` 报 `-race requires cgo`，开启 `CGO_ENABLED=1` 后报 `cgo: C compiler "gcc" not found`；环境缺少 C 编译器，并发安全性由 `sync.RWMutex` 与并发测试覆盖，但未获得竞态检测器验证。
+- `-race` 测试本地未执行：`go -C gateway test -race` 报 `-race requires cgo`，开启 `CGO_ENABLED=1` 后报 `cgo: C compiler "gcc" not found`；Windows 环境缺少 C 编译器。并发安全性已由 CI 独立 `race` job（`CGO_ENABLED=1`，`ubuntu-latest`）以 `go test -race -count=1 ./...` 验证通过，见 `docs/m1/test-plan.md` §29。
 
 集成窗口补充（`gateway/cmd/gateway/main_test.go`，3 个装配测试：tokenhub 可解析并确认 `*TokenHub` 实例、未知名称不可解析、重复注册返回 `already registered` 且不覆盖原实例）：
 

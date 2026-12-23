@@ -395,7 +395,7 @@ Failover 引入网关自有超时后，**不能把网关超时误记为客户端
 | 故障注入 | 全部候选 `open`、主备同时故障 | 按 Q9 决策返回 502 或受限探测，不发生级联放大或无限循环 | P3 |
 | 真实 Redis 与双实例（P4） | 两 Gateway 实例共享 Redis 健康状态，Lua 原子性 | 跨实例阈值一致；Redis 重启后可重建；故障注入下 fail-open 行为一致 | P4（R2） |
 
-**测试真实性说明：** 现有 CI（`.github/workflows/ci.yml:46`）设置 `CGO_ENABLED: "0"`，未启用 `-race`；本地模块记录显示环境缺少 gcc（`modules/provider/README.md:146`），竞态测试需在有 C 编译器环境补跑。真实 PostgreSQL/Redis 用例已有 `TEST_DATABASE_URL` / `TEST_REDIS_ADDR` 门控，真实上游已有 `PROVIDER_REAL_UPSTREAM` 门控，设计阶段均不得记为通过。
+**测试真实性说明：** 现有 CI 的 `backend` job（`.github/workflows/ci.yml:46`）设置 `CGO_ENABLED: "0"` 用于静态构建，另设独立 `race` job 以 `CGO_ENABLED=1` 在 `ubuntu-latest` 运行 `go test -race -count=1 ./...`（提交 `47cb651`，运行 `51424124628` 已通过）；本地 Windows 模块记录显示环境缺少 gcc（`modules/provider/README.md:146`），本机仍无法执行 `-race`。真实 PostgreSQL/Redis 用例已有 `TEST_DATABASE_URL` / `TEST_REDIS_ADDR` 门控，真实上游已有 `PROVIDER_REAL_UPSTREAM` 门控，设计阶段均不得记为通过。
 
 ---
 

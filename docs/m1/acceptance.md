@@ -35,7 +35,7 @@
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射；`alias.Provider` 未用于选择 Provider | 建立真实路由；记录实际命中渠道；明确默认渠道、优先级和禁用语义 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现，真实 Redis、多实例共享与故障注入/fail-open 恢复已验收 | 保留鉴权；补充 Key 生命周期及租户状态策略 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
-| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、GitHub Actions CI 与真实上游 Smoke Test 已通过 | 验证迁移失败回滚与校验和冲突；补端到端浏览器测试 |
+| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、GitHub Actions CI（含独立 `-race` job）与真实上游 Smoke Test 已通过 | 验证迁移失败回滚与校验和冲突；补端到端浏览器测试 |
 | 9 | 演示脚本和架构说明 | 部分实现 | `docs/architecture.md` 已记录模块结构与集成状态；无演示脚本 | 增加可重复演示脚本；持续补充运行验收证据 |
 
 **结论：** M1 尚不能标记为完成。当前最接近可用原型，但真实上游、多 Provider 运行验收、故障处理和测试证据仍不满足验收。
