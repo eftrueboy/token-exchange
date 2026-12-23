@@ -409,4 +409,5 @@
   - `finalization_failure_after_headers`：200、SSE 原样转发、`gateway_fact_persistence_failures_total` +1、无落库事实、不重试。
 - 本地 `-count=3` 重复运行、全量 `go test ./...`、`vet`、`build`、`git diff --check` 通过。
 - 文档对齐：§16.2 与 `streaming-facts-design.md` §11.2 中的 `TestStreamFacts*` 名称为重构前历史命名，当前等价覆盖位于 `modules/inference/service_test.go`（`TestStream*`）、`httpapi/stream_test.go` 及本新增 HTTP 级回归用例。
+- GitHub Actions `51432284611`（提交 `88c720b`）：`backend` 与 `race` 均 `success`，Linux/真实 PostgreSQL 17 下流式事实回归与 4 个 `FinalizeStream` 并发用例通过竞态检测。
 - 残余风险未变：流式中途进程退出丢未最终化事实仍依赖未批准的启动收敛/fail-stop；方案 1/2 与 `contracts/facts.Service` 扩展申请仍待负责人决策，本轮未实施。
