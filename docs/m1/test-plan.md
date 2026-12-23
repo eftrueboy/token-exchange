@@ -276,10 +276,10 @@
 
 | 关键场景 | 测试函数 | 预期断言 | 本窗口执行状态 |
 |---|---|---|---|
-| `FinalizeStream` 相同事实并发幂等 | `TestFinalizeStreamConcurrentIdenticalPostgres` | 8 并发全部返回 nil；`request_logs=1`、`usage_events=1`；提交行与事实逐字段一致 | 已编写；未执行（本窗口无 `TEST_DATABASE_URL`），待主控统一执行 |
-| `FinalizeStream` 不同事实并发冲突 | `TestFinalizeStreamConcurrentConflictingPostgres` | 8 并发仅 1 成功、其余 `ErrFactConflict`；`1/1` 行；提交的请求+Usage 组合必须等于某一候选事实，无混合态 | 已编写；未执行，待主控统一执行 |
-| `FinalizeStream` 事务回滚（注入 `usage_events` 触发器失败） | `TestFinalizeStreamRollbackPostgres` | 错误包装 `insert usage fact` + `injected usage failure`；回滚后 `request_logs=0`、`usage_events=0` | 已编写；未执行，待主控统一执行 |
-| 取消+actual 与 unknown 并发竞争 | `TestFinalizeStreamCancellationVsUnknownConcurrentPostgres` | 两种候选事实各 4 并发，共 8：胜出事实的 4 次相同最终化幂等成功（4 nil），落选事实的 4 次返回 `ErrFactConflict`；`1/1` 行；提交行必须完整匹配 `error/client_cancelled + actual` 或 `error/client_cancelled + unknown` 之一，无混合态 | 已编写；未执行，待主控统一执行 |
+| `FinalizeStream` 相同事实并发幂等 | `TestFinalizeStreamConcurrentIdenticalPostgres` | 8 并发全部返回 nil；`request_logs=1`、`usage_events=1`；提交行与事实逐字段一致 | 2026-12-24 主控真实 PostgreSQL 17 已执行 PASS（见 §32） |
+| `FinalizeStream` 不同事实并发冲突 | `TestFinalizeStreamConcurrentConflictingPostgres` | 8 并发仅 1 成功、其余 `ErrFactConflict`；`1/1` 行；提交的请求+Usage 组合必须等于某一候选事实，无混合态 | 2026-12-24 主控真实 PostgreSQL 17 已执行 PASS（见 §32） |
+| `FinalizeStream` 事务回滚（注入 `usage_events` 触发器失败） | `TestFinalizeStreamRollbackPostgres` | 错误包装 `insert usage fact` + `injected usage failure`；回滚后 `request_logs=0`、`usage_events=0` | 2026-12-24 主控真实 PostgreSQL 17 已执行 PASS（见 §32） |
+| 取消+actual 与 unknown 并发竞争 | `TestFinalizeStreamCancellationVsUnknownConcurrentPostgres` | 两种候选事实各 4 并发，共 8：胜出事实的 4 次相同最终化幂等成功（4 nil），落选事实的 4 次返回 `ErrFactConflict`；`1/1` 行；提交行必须完整匹配 `error/client_cancelled + actual` 或 `error/client_cancelled + unknown` 之一，无混合态 | 2026-12-24 主控真实 PostgreSQL 17 已执行 PASS（见 §32） |
 
 ### 16.2 `httpapi` 流式（`gateway/internal/httpapi/stream_test.go`）
 
@@ -297,7 +297,7 @@
 
 - `go -C gateway test -count=1 ./...`：退出码 0，全部本地测试通过；`modules/facts` 中 11 个 `TEST_DATABASE_URL` 门控测试（含本窗口新增 4 个）按设计跳过。
 - `go -C gateway vet ./...`：退出码 0。
-- 本会话环境 `TEST_DATABASE_URL` 未设置且无 `psql`，真实 PostgreSQL 用例未在本地执行；不得据此判定已通过。
+- 本窗口当时 `TEST_DATABASE_URL` 未设置且无 `psql`，真实 PostgreSQL 用例未在本地执行；2026-12-24 主控已以真实 PostgreSQL 17 执行上述 4 个用例并全部通过，见 §32。
 - 原观察项已由项目负责人批准并由集成窗口修复（生产代码与断言均已更新）：
   1. 首包前 `client_cancelled` 未发送响应，`request_logs.http_status` 由 502 改为 0；`TestStreamFactsPreFirstChunkCancellation`、`TestStreamFactsCancellationDuringProviderCall` 与 `TestStreamFactsCancellationAfterProviderReturnsStream` 均断言该字段。
   2. 首包前最终化失败也递增 `gateway_requests_total{status=error}` 与 `RequestDuration`，保持返回 500、不重试；`TestStreamFactsFinalizationFailureNoRetry` 断言错误请求与耗时样本各 +1。
@@ -394,3 +394,19 @@
 - 本地真实 PostgreSQL 17 执行两用例均通过；次级端点目前为本地桩，第二个商业上游凭据待负责人提供。
 - GitHub Actions `51430014353`（提交 `8ccdfad`）：`backend` 与 `race` 均 `success`，Linux/原生 psql/真实 PostgreSQL 17 与 Redis 7 下双 Provider 静态路由用例通过。
 - ADR-0004 方案 B 完整 Provider/模型/路由表模型与迁移仍待 R2 批准，本轮未执行任何生产事实模型变更。
+
+## 32. 流式事实回归固定证据（P0 阶段，2026-12-24）
+
+- 依据 `docs/m1/streaming-facts-design.md` §8.1 的 P0「回归固定（R1/R2 准备）」执行：不改生产代码、公共契约、事实模型或 Schema，仅补回归测试并同步过时文档。
+- 真实 PostgreSQL 17 定向复验 `modules/facts/postgres_test.go` 的 4 个 `FinalizeStream` 用例（§16.1）全部 PASS：相同事实并发幂等、不同事实并发冲突、触发器注入回滚、取消与 unknown 并发竞争；`TestFinalizeStreamPostgres` 与 `TestProviderStreamContractPostgres` 亦 PASS。
+- 新增 `gateway/cmd/gateway/streaming_facts_regression_test.go` 的 `TestStreamingFactsHTTPRegressionPostgres`（`TEST_DATABASE_URL` 门控），通过完整 HTTP 装配（httpapi + inference + facts + 真实 PostgreSQL + OpenAI 兼容桩）锁定当前 HTTP/SSE 与事实语义：
+  - `sse_success`：200、SSE 逐字节透传、`success/200/''` + `actual` Usage，事实各 1 行。
+  - `pre_first_chunk_upstream_error`：502、不回显上游错误正文、`error/502/upstream_transport_error` + `unknown`。
+  - `upstream_disconnect_after_headers`：200、不伪造 `[DONE]`、`error/200/upstream_disconnect|upstream_read_error`、保留 `actual` Usage。
+  - `client_cancel_before_first_chunk`：上游收到请求后取消，不写响应体、`error/0/client_cancelled` + `unknown`。
+  - `client_cancel_after_usage`：首行写入后客户端断开、`error/200/client_cancelled`、保留 `actual` Usage、不伪造 `[DONE]`。
+  - `finalization_failure_before_headers`：500、不重试、`gateway_fact_persistence_failures_total` +1、无落库事实。
+  - `finalization_failure_after_headers`：200、SSE 原样转发、`gateway_fact_persistence_failures_total` +1、无落库事实、不重试。
+- 本地 `-count=3` 重复运行、全量 `go test ./...`、`vet`、`build`、`git diff --check` 通过。
+- 文档对齐：§16.2 与 `streaming-facts-design.md` §11.2 中的 `TestStreamFacts*` 名称为重构前历史命名，当前等价覆盖位于 `modules/inference/service_test.go`（`TestStream*`）、`httpapi/stream_test.go` 及本新增 HTTP 级回归用例。
+- 残余风险未变：流式中途进程退出丢未最终化事实仍依赖未批准的启动收敛/fail-stop；方案 1/2 与 `contracts/facts.Service` 扩展申请仍待负责人决策，本轮未实施。
