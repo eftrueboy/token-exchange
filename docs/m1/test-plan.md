@@ -374,3 +374,12 @@
 - 原 `backend` job 保持 `CGO_ENABLED=0` 与静态构建，不受影响；生产 `gateway/Dockerfile` 仍为 `CGO_ENABLED=0`。
 - GitHub Actions `51424124628`（提交 `47cb651`）：`backend` 与 `race` 两个 job 均 `completed/success`，`Go race tests` 步骤通过，覆盖真实 PostgreSQL/Redis 集成用例与 Redis 故障注入用例。
 - 本地 Windows 环境仍缺少 gcc，未在本机执行 `-race`；竞态验证以 CI 证据为准。
+
+## 30. 真实迁移执行器失败回滚与校验和冲突演练证据（2026-12-24）
+
+- 新增 `gateway/internal/store/migration_runner_test.go`：`TEST_DATABASE_URL` 门控，每个用例独立随机 schema 并以 `DROP SCHEMA CASCADE`（5s 超时）清理，不改动仓库迁移文件，不污染 `public` schema。
+- 本机无原生 `psql` 且 WSL 受安全策略限制，测试在临时目录编译基于 pgx 的 `psql` 命令适配层并注入 PATH，让**未修改的 `migrations/run.sh`** 直接对真实 PostgreSQL 执行；并静态断言 `run.sh` 保留 `ON_ERROR_STOP=1`、不出现 `ON_ERROR_STOP=0`，以闭合错误传播契约。
+- 覆盖：001~004 全量应用与 SHA-256 校验和核对、重复执行跳过、迁移后预检、校验和冲突拒绝、重复 `usage_events` 导致 004 失败并整事务回滚（无 004 版本记录/无唯一索引/重复行未被删改）、多语句中途失败回滚（无前序表/无版本记录）、旧 Windows `\` 前缀 checksum 兼容与错误哈希仍拒绝。
+- 演练发现并修复 `migrations/run.sh` 的 Windows/MSYS 缺陷：`sha256sum` 二进制模式输出的前导 `\` 曾被写入 `schema_migrations.checksum`，导致与 Linux CI/服务器不一致；现对计算值与历史记录对称剥离该前缀，旧记录仍只读兼容。
+- 真实 PostgreSQL 执行 `-count=2` 重复演练、全量 `go test ./...`、`vet`、`build`、`sh -n migrations/run.sh`、`git diff --check` 均通过；独立交叉审核两轮无阻塞。
+- 生产数据库迁移仍未执行；原生 `psql` 客户端兼容性以 Linux CI 为准，仍需按 `docs/m1/partial-facts-scope.md` §5.2 完成备份、停写与维护窗口批准。

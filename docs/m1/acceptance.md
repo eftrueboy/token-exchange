@@ -67,7 +67,7 @@
 | P1 | 限流已完成真实 Redis、多实例共享与故障注入/fail-open 恢复验收；仍缺 Redis 主备切换或集群故障演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/ratelimit_fault_injection_test.go` | 单机 Redis 故障恢复语义已验证；高可用切换场景仍需运行验证 |
 | P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |
-| P1 | 迁移基础流程已在 WSL 验证，失败回滚和校验和冲突仍缺真实数据库证据 | `migrations/run.sh`、`compose.yaml` | 自动化迁移测试和故障演练不足 |
+| P1 | 迁移执行器已在真实 PostgreSQL 演练失败回滚与校验和冲突；生产库维护窗口与原生 psql 客户端兼容性仍缺证据 | `migrations/run.sh`、`gateway/internal/store/migration_runner_test.go`、`compose.yaml` | 生产库备份、停写、预检、应用与复检仍须按批准窗口执行 |
 | P1 | 测试覆盖不足 | 已有模块、契约、HTTP、真实 PostgreSQL/Redis、前端 lint/build、CI 与真实上游 Smoke Test；仍缺端到端浏览器测试 | 关键路径仍缺少端到端 UI 保障 |
 | P2 | Admin 聚合直接转换原始 Usage JSON | `gateway/internal/modules/adminapi/postgres.go` | 异常 Usage 可能导致接口 500 |
 | P2 | Playground SSE 边界、失败上下文、价格 rowKey 问题 | `web/src/pages/PlaygroundPage.tsx`、`web/src/pages/ModelsPage.tsx` | 交互和展示错误 |

@@ -25,6 +25,9 @@ for file in "$MIGRATIONS_DIR"/[0-9][0-9][0-9]_*.sql; do
     version="${filename%.sql}"
     checksum="$(sha256sum "$file")"
     checksum="${checksum%% *}"
+    # sha256sum on Windows/MSYS prefixes a backslash for binary mode; strip it
+    # so checksums match Linux CI/servers.
+    checksum="${checksum#\\}"
 
     existing="$(
         psql -X -q -tA -v version="$version" <<'SQL'
@@ -33,6 +36,9 @@ SQL
     )"
 
     if [ -n "$existing" ]; then
+        # Accept legacy checksums recorded with a leading backslash by older
+        # Windows/MSYS runs of this script.
+        existing="${existing#\\}"
         if [ "$existing" != "$checksum" ]; then
             echo "Migration checksum mismatch: $version" >&2
             exit 1

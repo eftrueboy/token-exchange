@@ -70,7 +70,7 @@ go -C gateway vet ./...
 - 模块已通过 `contracts/facts.Service` 集成到非流式 `httpapi`，旧 `store/facts.go`、`usage.go` 及旧测试已移除。
 - 新增 `migrations/preflight/004_usage_idempotency_preflight.sql`，用于重复键与索引定义预检。
 - 新增 `migrations/rehearse_004.sh` 与 `gateway/internal/store/migration_004_test.go`，在随机临时 schema 演练空库升级、重复执行和重复数据失败。
-- 真实迁移执行器、生产迁移预检与维护窗口演练仍未执行；集成测试在随机临时 schema 中应用 001～004。
+- 真实迁移执行器已在真实 PostgreSQL 的随机临时 schema 中演练（含失败回滚、校验和冲突与旧 Windows checksum 兼容），见 `docs/m1/test-plan.md` §30；生产迁移预检与维护窗口仍未执行。
 
 待执行：
 
@@ -106,5 +106,5 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 - 第一轮独立审核发现 Admin 聚合溢出、数据库错误吞掉、冲突字段不完整，已修复。
 - 第二轮独立审核发现并发测试断言错误及空上游模型边缘问题，已修复。
 - 第三轮独立静态复核未发现新的代码层面阻塞项。
-- 审核均为静态审查；真实 PostgreSQL 集成测试已通过，但生产迁移证据仍缺失。
+- 审核均为静态审查；真实 PostgreSQL 集成测试与迁移执行器演练已通过，但生产迁移证据仍缺失。
 - 当前不满足生产上线条件。必须完成迁移预检/演练，并由独立审核复验后再决定是否上线。
