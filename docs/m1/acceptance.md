@@ -33,7 +33,7 @@
 | 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage | 验证真实上游取消传播与连接关闭；补齐运行验收 |
 | 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败 | 明确重试边界与 Failover；真实上游故障演练 |
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射；`alias.Provider` 未用于选择 Provider | 建立真实路由；记录实际命中渠道；明确默认渠道、优先级和禁用语义 |
-| 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现 | 保留鉴权；补充 Key 生命周期及租户状态策略；补真实 Redis/多实例验收 |
+| 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现，真实 Redis、多实例共享与故障注入/fail-open 恢复已验收 | 保留鉴权；补充 Key 生命周期及租户状态策略 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
 | 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、GitHub Actions CI 与真实上游 Smoke Test 已通过 | 验证迁移失败回滚与校验和冲突；补端到端浏览器测试 |
 | 9 | 演示脚本和架构说明 | 部分实现 | `docs/architecture.md` 已记录模块结构与集成状态；无演示脚本 | 增加可重复演示脚本；持续补充运行验收证据 |
@@ -64,7 +64,7 @@
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
 | P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go` | 生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子并限制 `/metrics` 暴露 |
 | P1 | 单 Provider，路由字段未真正生效 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go` | 不满足多 Provider 验收 |
-| P1 | 限流已有真实 Redis 与多实例共享验收，仍缺 Redis 故障注入演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go` | 故障恢复语义仍需运行验证 |
+| P1 | 限流已完成真实 Redis、多实例共享与故障注入/fail-open 恢复验收；仍缺 Redis 主备切换或集群故障演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/ratelimit_fault_injection_test.go` | 单机 Redis 故障恢复语义已验证；高可用切换场景仍需运行验证 |
 | P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |
 | P1 | 迁移基础流程已在 WSL 验证，失败回滚和校验和冲突仍缺真实数据库证据 | `migrations/run.sh`、`compose.yaml` | 自动化迁移测试和故障演练不足 |
