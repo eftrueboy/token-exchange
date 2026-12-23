@@ -392,4 +392,5 @@
   - `TestMultiProviderRuntimeRoutingAndFactsPostgres`（`TEST_DATABASE_URL` 门控）：两个独立 OpenAI 兼容端点经统一 `/v1/chat/completions` 的非流式与 SSE 请求，验证上游模型改写、Provider 凭据隔离、命中次数、`request_logs` 与 `usage_events` 双 Provider 分布、Prometheus 指标增量。
   - `TestMultiProviderRuntimeRealUpstream`（`PROVIDER_REAL_UPSTREAM=1` + `PROVIDER_A_*` 门控）：真实 TokenHub 与独立次级端点经统一 API 完成 `max_tokens=1` 请求并落库；若提供 `PROVIDER_B_BASE_URL`/`PROVIDER_B_API_KEY`（`PROVIDER_B_MODEL` 可选，默认 `hy4`），同一用例自动切换为两个真实商业上游；未设置时测试日志会显式说明次级端点为本地桩。
 - 本地真实 PostgreSQL 17 执行两用例均通过；次级端点目前为本地桩，第二个商业上游凭据待负责人提供。
+- GitHub Actions `51430014353`（提交 `8ccdfad`）：`backend` 与 `race` 均 `success`，Linux/原生 psql/真实 PostgreSQL 17 与 Redis 7 下双 Provider 静态路由用例通过。
 - ADR-0004 方案 B 完整 Provider/模型/路由表模型与迁移仍待 R2 批准，本轮未执行任何生产事实模型变更。
