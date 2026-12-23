@@ -411,3 +411,16 @@
 - 文档对齐：§16.2 与 `streaming-facts-design.md` §11.2 中的 `TestStreamFacts*` 名称为重构前历史命名，当前等价覆盖位于 `modules/inference/service_test.go`（`TestStream*`）、`httpapi/stream_test.go` 及本新增 HTTP 级回归用例。
 - GitHub Actions `51432284611`（提交 `88c720b`）：`backend` 与 `race` 均 `success`，Linux/真实 PostgreSQL 17 下流式事实回归与 4 个 `FinalizeStream` 并发用例通过竞态检测。
 - 残余风险未变：流式中途进程退出丢未最终化事实仍依赖未批准的启动收敛/fail-stop；方案 1/2 与 `contracts/facts.Service` 扩展申请仍待负责人决策，本轮未实施。
+
+## 33. 敏感信息整改与真实上游故障/取消传播演练证据（2026-12-24）
+
+- 敏感信息整改（关闭 `docs/m1/acceptance.md` §4 的 P2「完整请求体写入日志」）：
+  - `gateway/internal/modules/provider/tokenhub.go` 移除 `log.Printf("upstream url=%s body=%s", ...)`，改为低基数结构化事件 `event=provider_upstream_call`，仅包含 `provider`、`status`、`response_bytes`、`latency_ms`、`result`；错误路径不输出 URL、请求体、prompt、API Key 或上游响应正文。构造阶段 `url.Parse` 错误不再回显原始 URL（防止 URL 内嵌凭据经 `main` 启动日志外泄）。
+  - `gateway/internal/httpapi/chat_handler.go` 的 `errorCause` 对 `*contractprovider.Error` 仅回显脱敏 `Cause`（如 `upstream error: upstream status 401`），`Cause == nil` 时回落 `upstream failure`，不把内部 Provider 名称与错误分类暴露给调用方。
+  - `gateway/internal/modules/provider/tokenhub_test.go` 新增 `TestOpenAICompatibleNeverLogsSensitiveData` 与非法 URL 凭据不回显用例；`gateway/internal/httpapi/chat_test.go` 新增结构化 Provider 错误回显用例。
+- 真实上游故障演练：`gateway/cmd/gateway/real_upstream_fault_integration_test.go` 新增 `TestRealUpstreamFaultAndCancellationIntegration`（`PROVIDER_REAL_UPSTREAM=1` + `PROVIDER_A_*` 门控，真实 PostgreSQL 事实落库），所有失败输出经 `redactRuntimeSecrets` 脱敏：
+  - `client_cancel_propagates_to_upstream_request`：Provider 级取消覆盖首包前与 SSE 读取中两种落点，断言 `context.Canceled`/`KindCanceled` 且 5s 内返回；完整 HTTP 链断言 `error/200/client_cancelled`、`usage_source` 为 `actual|unknown`、健康中性（success/failure 指标增量均为 0），且响应不回显 prompt marker。
+  - `non_stream_timeout_is_bounded_and_sanitized`：先用 1ms 总超时直接调用真实上游断言 `contractprovider.KindTimeout`，再走完整 HTTP 链断言 502、脱敏、`error/502/upstream_error` + `unknown` 与 `gateway_provider_requests_total{result=failure}` +1。
+  - `upstream_4xx_is_sanitized_and_health_neutral`：连续 3 次非法凭据真实 401（超过连续 3 次降级的健康阈值），断言每次 502、`upstream error: upstream status 4xx`、不含内部 `provider error:` 前缀与凭据/prompt/URL、failure 指标 +3，且 `healthy=1`、`degraded=0`、`unavailable=0`。
+- 本地真实 PostgreSQL 17 + 真实 TokenHub（模型 `hy4`）执行定向演练 3/3 PASS；全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。独立只读审核发现并闭环了失败输出凭据泄露、取消读取路径、超时分类证据与 4xx 健康阈值有效性 4 项问题。
+- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；真实上游流式中途断开传播；第二个商业上游凭据 `PROVIDER_B_*`。

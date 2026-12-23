@@ -3,7 +3,7 @@
 **记录日期：** 2026-12-21
 **对应阶段：** M1 LLM Gateway
 **证据类型：** 仓库静态审查、Go 单元测试、用户 WSL 运行反馈
-**本环境运行验证：** 已执行 Go 全量测试、静态检查、构建和真实 PostgreSQL 集成测试；未执行 Docker、真实上游调用或生产部署
+**本环境运行验证：** 已执行 Go 全量测试、静态检查、构建、真实 PostgreSQL/Redis 集成测试与 opt-in 真实上游 Smoke/故障演练；未执行本机 Docker 命令或生产部署
 **外部运行验证：** 用户已在 WSL 确认镜像构建、迁移启动、迁移重复执行和 Gateway 健康检查符合预期
 
 > 本文记录代码现状，不替代运行验收。只有自动化测试和人工验证均有证据后，才能将项目标记为“已通过”。
@@ -30,8 +30,8 @@
 |---|---|---|---|---|
 | 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider；`inference.resolveProvider` 按 `model_aliases.provider` 静态选择；`TestMultiProviderRuntimeRoutingAndFactsPostgres` 与 `TestMultiProviderRuntimeRealUpstream` 已通过双 Provider 运行验收（含真实 TokenHub + 独立次级端点） | 配置第二个商业上游凭据做真实双上游验收（当前次级端点为本地 OpenAI 兼容桩，提供 `PROVIDER_B_*` 后同一用例即可覆盖）；自动 Failover 延后 |
 | 2 | 非流式和 SSE 均能工作 | 部分实现 | `gateway/internal/httpapi/chat_handler.go`；`gateway/internal/modules/provider/tokenhub.go` | 补充真实上游 SSE 首块、结束标记和异常响应测试；不能仅凭代码判定运行通过 |
-| 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage | 验证真实上游取消传播与连接关闭；补齐运行验收 |
-| 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败 | 明确重试边界与 Failover；真实上游故障演练 |
+| 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage；`TestRealUpstreamFaultAndCancellationIntegration` 已验证真实上游取消传播与健康中性 | 补齐端到端浏览器交互与多尝试/Failover 场景下的取消传播 |
+| 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败；真实上游 `KindTimeout`、`4xx` 脱敏与被动健康中性已演练 | 明确重试边界与 Failover；仍缺真实上游流式中途断开传播演练 |
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射到 `provider` 与 `upstream_model`；`alias.Provider` 在非流式与流式路径均用于选择 Provider；`request_logs.provider`、`gateway_requests_total`、`gateway_provider_requests_total` 记录实际命中渠道 | ADR-0004 方案 B 完整 Provider/模型/路由表模型与默认渠道、优先级语义仍待 R2 批准 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现，真实 Redis、多实例共享与故障注入/fail-open 恢复已验收 | 保留鉴权；补充 Key 生命周期及租户状态策略 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
@@ -71,7 +71,6 @@
 | P1 | 测试覆盖不足 | 已有模块、契约、HTTP、真实 PostgreSQL/Redis、前端 lint/build、CI 与真实上游 Smoke Test；仍缺端到端浏览器测试 | 关键路径仍缺少端到端 UI 保障 |
 | P2 | Admin 聚合直接转换原始 Usage JSON | `gateway/internal/modules/adminapi/postgres.go` | 异常 Usage 可能导致接口 500 |
 | P2 | Playground SSE 边界、失败上下文、价格 rowKey 问题 | `web/src/pages/PlaygroundPage.tsx`、`web/src/pages/ModelsPage.tsx` | 交互和展示错误 |
-| P2 | 完整请求体写入日志 | `gateway/internal/modules/provider/tokenhub.go` | 可能泄露 prompt 和业务数据 |
 
 ## 5. 设计冲突与待确认决策
 

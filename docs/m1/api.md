@@ -71,7 +71,7 @@ Content-Type: application/json
 }
 ```
 
-已知问题：上游 4xx 被统一转为 502；错误消息可能包含上游响应正文；数据库错误与业务错误未区分。
+已知问题：上游 4xx 被统一转为 502；数据库错误与业务错误未区分。结构化 Provider 错误仅回显脱敏 `Cause`（如 `upstream error: upstream status 401`），不回显上游响应正文、请求 URL、凭据、请求体或内部 Provider 名称与错误分类。
 
 ## 3. Admin 接口
 

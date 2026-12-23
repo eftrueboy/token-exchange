@@ -14,6 +14,7 @@ import (
 	"token-exchange/gateway/internal/config"
 	contractauth "token-exchange/gateway/internal/contracts/auth"
 	contractinference "token-exchange/gateway/internal/contracts/inference"
+	contractprovider "token-exchange/gateway/internal/contracts/provider"
 )
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -135,6 +136,22 @@ func TestChatCompletionsErrorMapping(t *testing.T) {
 			wantBody:    true,
 		},
 		{
+			name: "structured provider error echoes only sanitized cause",
+			err: &contractinference.Error{Code: contractinference.CodeUpstream, Cause: contractprovider.NewError(
+				"internal-provider-name", contractprovider.KindHTTP4xx, 401, 0, errors.New("upstream status 401"))},
+			wantStatus:  http.StatusBadGateway,
+			wantMessage: "upstream error: upstream status 401",
+			wantBody:    true,
+		},
+		{
+			name: "structured provider error without cause hides internal metadata",
+			err: &contractinference.Error{Code: contractinference.CodeUpstream, Cause: contractprovider.NewError(
+				"internal-provider-name", contractprovider.KindConnection, 0, 0, nil)},
+			wantStatus:  http.StatusBadGateway,
+			wantMessage: "upstream error: upstream failure",
+			wantBody:    true,
+		},
+		{
 			name:        "fact persistence",
 			err:         &contractinference.Error{Code: contractinference.CodeFactPersistence, Cause: errors.New("db unavailable")},
 			wantStatus:  http.StatusInternalServerError,
@@ -243,11 +260,11 @@ func TestChatCompletionsRequestValidation(t *testing.T) {
 func TestChatCompletionsBodyLimit(t *testing.T) {
 	const limit = int64(config.DefaultMaxRequestBodyBytes)
 	cases := []struct {
-		name      string
-		cfgLimit  int64
-		bodySize  int
-		stream    bool
-		chunked   bool
+		name       string
+		cfgLimit   int64
+		bodySize   int
+		stream     bool
+		chunked    bool
 		wantStatus int
 	}{
 		{name: "default limit at boundary passes", cfgLimit: 0, bodySize: int(limit), wantStatus: http.StatusOK},

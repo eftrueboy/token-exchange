@@ -40,11 +40,11 @@
 | 项目 | 行为 |
 |---|---|
 | `Name()` | `OpenAICompatible` 返回构造时传入并去除首尾空白的 `name`；`TokenHub` 固定返回 `"tokenhub"` |
-| 构造 | `NewOpenAICompatible` 对 `name` 去首尾空白，对 `baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空则返回普通 error（`provider name must not be empty` / `provider base URL must not be empty`）与 `nil`；随后用 `net/url.Parse` 校验，仅允许 `http`/`https`（大小写不敏感）且 `Host` 非空，否则返回普通 error（`provider base URL is invalid: ...` / `provider base URL must be an http or https URL with a host`）与 `nil`；`NewTokenHub` 保持无 error 返回值与不校验 `baseURL` 的旧行为；`baseURL` 去掉尾部 `/`；`http.Client` 无整体 `Timeout`，`Transport` 设置 `ResponseHeaderTimeout: 30 * time.Second`；新增 `NewOpenAICompatibleWithTimeouts` 显式传入非流式总超时与流式空闲超时（<=0 回退默认 60s / 120s），`NewOpenAICompatible` 与 `NewTokenHub` 委托默认常量 |
+| 构造 | `NewOpenAICompatible` 对 `name` 去首尾空白，对 `baseURL` 先 `TrimSpace` 再 `TrimRight(baseURL, "/")`，两者任一结果为空则返回普通 error（`provider name must not be empty` / `provider base URL must not be empty`）与 `nil`；随后用 `net/url.Parse` 校验，仅允许 `http`/`https`（大小写不敏感）且 `Host` 非空，否则返回普通 error（`provider base URL is invalid` / `provider base URL must be an http or https URL with a host`；`url.Parse` 的原始错误不回显，避免 URL 内嵌凭据外泄）与 `nil`；`NewTokenHub` 保持无 error 返回值与不校验 `baseURL` 的旧行为；`baseURL` 去掉尾部 `/`；`http.Client` 无整体 `Timeout`，`Transport` 设置 `ResponseHeaderTimeout: 30 * time.Second`；新增 `NewOpenAICompatibleWithTimeouts` 显式传入非流式总超时与流式空闲超时（<=0 回退默认 60s / 120s），`NewOpenAICompatible` 与 `NewTokenHub` 委托默认常量 |
 | 请求地址 | `POST <baseURL>/chat/completions`，请求体为 `bytes.NewReader(req.Body)` 原样发送；`UpstreamModel` 仅作元数据，不重写 Body |
 | 公共请求头 | `Authorization: Bearer <apiKey>`、`User-Agent: curl/8.0`、`Content-Type: application/json` |
 | 流式请求头 | 在上述请求头基础上增加 `Accept: text/event-stream` |
-| 非流式日志 | 保留 `log.Printf("upstream url=%s body=%s", url, string(req.Body))`；流式调用无此日志 |
+| 非流式日志 | 低基数结构化事件 `event=provider_upstream_call provider=<name> status=<code> response_bytes=<n> latency_ms=<n>`；错误分支仅记录 `provider`、`status`、`result=error|read_error` 与 `latency_ms`；不输出 URL、请求体、prompt、API Key 或上游响应正文；流式调用无此日志 |
 | 非流式 `< 400` | 整个请求（含响应头与响应体读取）受 `nonStreamTimeout` 约束；读取完整响应体（defer 关闭），返回 `ChatResponse{Body: 原始字节, HTTPStatus: 状态码}`；自有超时归 `KindTimeout`，客户端取消仍归 `KindCanceled` |
 | 非流式 `>= 400` | 排空并关闭响应体，返回 `*contractprovider.Error`：`429` 为 `http_429`（解析 `Retry-After` 秒数或 HTTP 日期，非法/过期/溢出为 0），其余 4xx 为 `http_4xx`，5xx 为 `http_5xx`，`HTTPStatus` 为上游状态码；`Cause` 为脱敏错误（`upstream status <code>`），绝不回显上游响应正文 |
 | 流式 `< 400` | 返回包裹了空闲超时逻辑的 `io.ReadCloser`（无总超时），每次 Read 受 `streamIdleTimeout` 约束；超时取消内部上游请求上下文并将错误归一化为 `context.DeadlineExceeded`，由调用方（inference）归为 `KindTimeout`；其他读取错误与字节流保持原语义，由调用方关闭与分类 |
@@ -163,7 +163,7 @@ go -C gateway vet ./...
 - `Registry` 仅接受非 nil 接口值，未对类型化 nil 指针（如 `(*TokenHub)(nil)`）做反射检查；无注销/替换接口，重复 name 只能通过新建 `Registry` 重新装配。
 - `NewTokenHub` 为保持原签名与行为，不校验 `baseURL` 是否为空或合法；需要配置校验的装配应使用 `NewOpenAICompatible`。`NewOpenAICompatible` 校验 `name` 与 `baseURL` 清理后非空，并要求 `baseURL` 为 `http`/`https` 且 `Host` 非空，但不做网络可达性或主机名语法的额外校验。
 - `TokenHub` 与 `OpenAICompatible` 不支持零值使用：必须通过 `NewTokenHub` 或 `NewOpenAICompatible` 构造，零值的 `client` 为 `nil`、`baseURL` 为空，调用方法会失败或 panic；`Registry` 零值仍可直接 `Register` / `Resolve` / `Names`。
-- 非流式请求保留 `log.Printf` 记录上游 URL 与请求体（与旧实现一致，含原本的敏感信息暴露面）。
+- 非流式日志仅输出低基数结构化事件；`TestOpenAICompatibleNeverLogsSensitiveData` 防回归覆盖成功、上游错误与流式成功路径，断言不输出 URL、请求体、prompt、API Key 与上游错误正文。
 - `ResponseHeaderTimeout` 为硬编码 30 秒，不可配置；未通过 30 秒真实等待测试验证，而以客户端配置断言覆盖。
 - 流式空闲超时采用内部可取消上下文 + 每次 Read 重置计时器实现（Go 1.27 无客户端 `SetReadDeadline` API）；空闲到期会取消上游请求，不支持在超时后继续同一流。
-- 本环境无 `gcc`，竞态检测器无法运行；并发行为仅由并发单元测试验证。
+- 本地 Windows 环境无 `gcc`，未在本机运行竞态检测器；CI 独立 `race` job 在 `ubuntu-latest` 上运行 `go test -race -count=1 ./...`。

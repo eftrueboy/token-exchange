@@ -98,7 +98,9 @@ func NewOpenAICompatibleWithTimeouts(name, baseURL, apiKey string,
 	}
 	parsed, err := url.Parse(trimmedBaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("provider base URL is invalid: %v", err)
+		// url.Parse echoes the raw URL (including userinfo/query tokens); do not
+		// propagate it into logs or startup fatal output.
+		return nil, fmt.Errorf("provider base URL is invalid")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
@@ -162,21 +164,27 @@ func (p *OpenAICompatible) ChatCompletions(ctx context.Context, req ChatRequest)
 	httpReq.Header.Set("User-Agent", "curl/8.0")
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	log.Printf("upstream url=%s body=%s", url, string(req.Body))
-
+	start := time.Now()
 	resp, err := p.client.Do(httpReq)
+	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
+		log.Printf("event=provider_upstream_call provider=%s result=error latency_ms=%d", p.name, latencyMs)
 		return nil, p.classifyError(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= http.StatusBadRequest {
 		_, _ = io.Copy(io.Discard, resp.Body)
+		log.Printf("event=provider_upstream_call provider=%s status=%d latency_ms=%d", p.name, resp.StatusCode, latencyMs)
 		return nil, p.httpStatusError(resp.StatusCode, resp.Header)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		log.Printf("event=provider_upstream_call provider=%s status=%d result=read_error latency_ms=%d",
+			p.name, resp.StatusCode, latencyMs)
 		return nil, p.classifyError(ctx, err)
 	}
+	log.Printf("event=provider_upstream_call provider=%s status=%d response_bytes=%d latency_ms=%d",
+		p.name, resp.StatusCode, len(body), latencyMs)
 	return &ChatResponse{Body: body, HTTPStatus: resp.StatusCode}, nil
 }
 

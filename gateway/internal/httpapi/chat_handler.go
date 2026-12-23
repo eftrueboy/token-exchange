@@ -10,6 +10,7 @@ import (
 	"token-exchange/gateway/internal/config"
 	contractauth "token-exchange/gateway/internal/contracts/auth"
 	contractinference "token-exchange/gateway/internal/contracts/inference"
+	contractprovider "token-exchange/gateway/internal/contracts/provider"
 	"token-exchange/gateway/internal/transport/httpjson"
 )
 
@@ -119,10 +120,19 @@ func writeInferenceError(w http.ResponseWriter, err error, modelAlias string) {
 
 // errorCause unwraps the contract error so upstream error text keeps the
 // pre-refactor message rather than exposing the "inference error: ..." wrapper.
+// For structured provider errors only the sanitized Cause is echoed; internal
+// provider names and error kinds are not exposed to callers.
 func errorCause(err error) string {
 	var appErr *contractinference.Error
 	if errors.As(err, &appErr) && appErr.Cause != nil {
-		return appErr.Cause.Error()
+		err = appErr.Cause
+	}
+	var providerErr *contractprovider.Error
+	if errors.As(err, &providerErr) {
+		if providerErr.Cause != nil {
+			return providerErr.Cause.Error()
+		}
+		return "upstream failure"
 	}
 	return err.Error()
 }

@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -519,9 +522,15 @@ func TestOpenAICompatibleCustomNameHTTPBehavior(t *testing.T) {
 		t.Fatalf("ChatCompletions = (%+v, %v), want 201 and %q", resp, err, responseBody)
 	}
 	logged := logBuf.String()
-	wantLog := "upstream url=" + server.URL + "/v1/chat/completions body=" + requestBody
+	wantLog := "event=provider_upstream_call provider=partner-b status=201 response_bytes=" +
+		strconv.Itoa(len(responseBody))
 	if !strings.Contains(logged, wantLog) {
 		t.Fatalf("log = %q, want it to contain %q", logged, wantLog)
+	}
+	for _, secret := range []string{server.URL, requestBody, "custom-key"} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("log = %q leaked %q", logged, secret)
+		}
 	}
 
 	logBuf.Reset()
@@ -1093,6 +1102,18 @@ func TestNewOpenAICompatibleWithTimeouts(t *testing.T) {
 			assertUnwrappedError(t, err)
 		}
 	})
+
+	t.Run("invalid URL error does not echo credentials", func(t *testing.T) {
+		const urlMarker = "SECRET_URL_TOKEN"
+		p, err := NewOpenAICompatibleWithTimeouts("partner", "https://"+urlMarker+"@%zz", "key", 10*time.Second, 20*time.Second)
+		if err == nil || p != nil {
+			t.Fatal("want plain error and nil provider for malformed base URL")
+		}
+		assertUnwrappedError(t, err)
+		if strings.Contains(err.Error(), urlMarker) || strings.Contains(err.Error(), "%zz") {
+			t.Fatalf("error echoed raw base URL: %v", err)
+		}
+	})
 }
 
 func TestOpenAICompatibleNonStreamTotalTimeoutCoversBodyRead(t *testing.T) {
@@ -1225,5 +1246,97 @@ func TestOpenAICompatibleShortTimeoutsDoNotBreakFastResponses(t *testing.T) {
 	}
 	if string(body) != streamBody {
 		t.Fatalf("stream = %q, want %q", body, streamBody)
+	}
+}
+
+func TestOpenAICompatibleNeverLogsSensitiveData(t *testing.T) {
+	const (
+		promptMarker = "SECRET_PROMPT_MARKER_DO_NOT_LOG"
+		queryMarker  = "SECRET_QUERY_TOKEN"
+		apiKey       = "sk-secret-provider-key"
+		errorMarker  = "SECRET_UPSTREAM_ERROR_BODY"
+	)
+
+	var logBuf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origWriter)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Mode {
+		case "error":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"` + errorMarker + `"}`))
+		case "stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {}\n\ndata: [DONE]\n\n"))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chat-ok"}`))
+		}
+	}))
+	defer server.Close()
+
+	requestBody := `{"mode":"%s","model":"upstream-model","messages":[{"role":"user","content":"` + promptMarker + `"}]}`
+	cases := []struct {
+		name   string
+		mode   string
+		stream bool
+	}{
+		{"non_stream_success", "ok", false},
+		{"non_stream_upstream_error", "error", false},
+		{"stream_success", "stream", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			p, err := NewOpenAICompatible("safe-provider", server.URL, apiKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				q := r.URL.Query()
+				q.Set("token", queryMarker)
+				r.URL.RawQuery = q.Encode()
+				return http.DefaultTransport.RoundTrip(r)
+			})
+			body := []byte(fmt.Sprintf(requestBody, tc.mode))
+			var callErr error
+			if tc.stream {
+				var stream io.ReadCloser
+				stream, callErr = p.ChatCompletionsStream(context.Background(), ChatRequest{Body: body})
+				if callErr == nil {
+					_, callErr = io.ReadAll(stream)
+					_ = stream.Close()
+				}
+			} else {
+				_, callErr = p.ChatCompletions(context.Background(), ChatRequest{Body: body})
+			}
+			if tc.mode == "error" {
+				var providerErr *contractprovider.Error
+				if !errors.As(callErr, &providerErr) {
+					t.Fatalf("error = %v, want *contractprovider.Error", callErr)
+				}
+			} else if callErr != nil {
+				t.Fatal(callErr)
+			}
+			logged := logBuf.String()
+			for _, secret := range []string{promptMarker, queryMarker, apiKey, errorMarker, server.URL, string(body)} {
+				if strings.Contains(logged, secret) {
+					t.Fatalf("log = %q leaked %q", logged, secret)
+				}
+			}
+			if tc.stream {
+				if logged != "" {
+					t.Fatalf("streaming wrote logs = %q, want none", logged)
+				}
+			} else if !strings.Contains(logged, "event=provider_upstream_call provider=safe-provider") {
+				t.Fatalf("log = %q, want structured provider call event", logged)
+			}
+		})
 	}
 }
