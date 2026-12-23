@@ -423,4 +423,5 @@
   - `non_stream_timeout_is_bounded_and_sanitized`：先用 1ms 总超时直接调用真实上游断言 `contractprovider.KindTimeout`，再走完整 HTTP 链断言 502、脱敏、`error/502/upstream_error` + `unknown` 与 `gateway_provider_requests_total{result=failure}` +1。
   - `upstream_4xx_is_sanitized_and_health_neutral`：连续 3 次非法凭据真实 401（超过连续 3 次降级的健康阈值），断言每次 502、`upstream error: upstream status 4xx`、不含内部 `provider error:` 前缀与凭据/prompt/URL、failure 指标 +3，且 `healthy=1`、`degraded=0`、`unavailable=0`。
 - 本地真实 PostgreSQL 17 + 真实 TokenHub（模型 `hy4`）执行定向演练 3/3 PASS；全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。独立只读审核发现并闭环了失败输出凭据泄露、取消读取路径、超时分类证据与 4xx 健康阈值有效性 4 项问题。
+- GitHub Actions `51435636211`（提交 `aa269f5`）：`backend` 与 `race` 均 `completed/success`，Linux/真实 PostgreSQL 17 与 Redis 7 下竞态检测通过，真实上游门控用例在 CI 中按预期跳过。
 - 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；真实上游流式中途断开传播；第二个商业上游凭据 `PROVIDER_B_*`。
