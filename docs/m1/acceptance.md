@@ -62,7 +62,7 @@
 |---|---|---|---|
 | P0 | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化 | 已披露的残余风险；完整启动收敛仍延后 |
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
-| P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go` | 生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子并限制 `/metrics` 暴露 |
+| P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go`、`compose.yaml` | Compose 已绑定 `127.0.0.1:18090` 限制 `/metrics` 仅本机可达；生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子，并在反向代理层限制 `/metrics` 暴露来源 |
 | P1 | 单 Provider，路由字段未真正生效 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go` | 不满足多 Provider 验收 |
 | P1 | 限流已完成真实 Redis、多实例共享与故障注入/fail-open 恢复验收；仍缺 Redis 主备切换或集群故障演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/ratelimit_fault_injection_test.go` | 单机 Redis 故障恢复语义已验证；高可用切换场景仍需运行验证 |
 | P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |

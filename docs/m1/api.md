@@ -212,7 +212,7 @@ Base URL 和 Key 配置状态按 `PROVIDERS_JSON` 中的具名 Provider 填充�
 
 ### `GET /metrics`
 
-返回 Prometheus 文本格式，当前无鉴权。已有指标：
+返回 Prometheus 文本格式，当前无鉴权。Compose 默认将网关绑定在 `127.0.0.1:18090`，因此 `/metrics` 仅本机可达；对外部署时须在反向代理层限制其访问来源。已有指标：
 
 - `gateway_requests_total{model_alias,provider,status}`
 - `gateway_request_duration_seconds{model_alias,provider}`

@@ -190,8 +190,8 @@ Admin API 使用 `POST /admin/login` 建立的短期会话（`tx_admin_session` 
 
 - 管理员口令仍是共享静态值（仅用于登录换取短期会话，不持久化在浏览器）；生产须设置至少 16 字符的强 `ADMIN_TOKEN`。
 - `APP_ENV=production` 会拒绝弱默认口令并禁用迁移种子中的演示 Key；演示凭据仅适用于可丢弃开发环境。
-- `/metrics` 未鉴权。
-- 网关端口当前绑定宿主机所有网卡。
+- `/metrics` 未鉴权；Compose 已将网关绑定在 `127.0.0.1:18090`，仅本机可达，对外部署时须在反向代理层限制 `/metrics` 访问来源。
+- 网关默认不绑定公网网卡；如需对外提供服务，请通过反向代理只暴露 `/v1/chat/completions`、`/admin/*` 与 `/healthz`。
 - 请求体默认上限为 1 MiB，可通过 `MAX_REQUEST_BODY_BYTES` 配置；Redis RPM 限流默认每 API Key 60 次/分钟，可通过 `RATE_LIMIT_RPM` 调整。
 - 完整上游请求体可能被写入日志。
 
