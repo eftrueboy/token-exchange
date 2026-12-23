@@ -434,4 +434,5 @@
   - `TestMigration004CreateIndexBlocksOnActiveWrites`：轮询 `pg_stat_activity` 确认 `CREATE UNIQUE INDEX` 进入 `wait_event_type='Lock'`（消除固定 sleep 的假通过），随后提交持有 `usage_events` 写锁的事务；10,000 行样本提交后建索引耗时 `9.0ms～9.8ms`，观测到阻塞等待 `9.2ms～10.7ms`，运行层面证明 §5.2 停写步骤为必要条件。
 - `docs/m1/partial-facts-scope.md` §5.3 补充目标库执行单：统一 `PG*` 与单 schema `PGOPTIONS`、目标 schema/001～003 已应用前提断言、活跃写事务检查、`run.sh` 显式 `POSTGRES_USER`/`POSTGRES_DB`（避免覆盖 `PGUSER`/`PGDATABASE`）、后置 `index_ok` 与 `schema_migrations` 核验、`PGPASSFILE`/`PGSERVICE` 凭据隔离、中止与回滚判据、审批签字栏。
 - 定向 `-count=3`、全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 全部通过（退出码 0）；独立只读审核两轮，闭环锁等待确定性、`run.sh` 连接参数覆盖、search_path 回退 public、索引缺失断言与耗时口径问题。
+- GitHub Actions `51439414788`（提交 `3876197`）：`backend` 与 `race` 均 `completed/success`，Linux/原生 psql/真实 PostgreSQL 17 下 004 预检与锁等待用例通过竞态检测。
 - 未执行：生产库预检、备份恢复演练、生产 004 应用与新二进制上线；本环境无生产库访问与维护窗口批准（本地亦无 `pg_dump`/`psql`）。
