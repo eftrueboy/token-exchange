@@ -28,14 +28,14 @@
 
 | # | 验收项 | 状态 | 代码证据 | 缺口与通过条件 |
 |---|---|---|---|---|
-| 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 可注册多个 OpenAI Compatible Provider；`model_aliases.provider` 静态选择；默认示例仍仅配置 TokenHub | 配置第二个实际上游并完成两个 Provider 的运行验收；自动 Failover 延后 |
+| 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider；`inference.resolveProvider` 按 `model_aliases.provider` 静态选择；`TestMultiProviderRuntimeRoutingAndFactsPostgres` 与 `TestMultiProviderRuntimeRealUpstream` 已通过双 Provider 运行验收（含真实 TokenHub + 独立次级端点） | 配置第二个商业上游凭据做真实双上游验收（当前次级端点为本地 OpenAI 兼容桩，提供 `PROVIDER_B_*` 后同一用例即可覆盖）；自动 Failover 延后 |
 | 2 | 非流式和 SSE 均能工作 | 部分实现 | `gateway/internal/httpapi/chat_handler.go`；`gateway/internal/modules/provider/tokenhub.go` | 补充真实上游 SSE 首块、结束标记和异常响应测试；不能仅凭代码判定运行通过 |
 | 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage | 验证真实上游取消传播与连接关闭；补齐运行验收 |
 | 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败 | 明确重试边界与 Failover；真实上游故障演练 |
-| 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射；`alias.Provider` 未用于选择 Provider | 建立真实路由；记录实际命中渠道；明确默认渠道、优先级和禁用语义 |
+| 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射到 `provider` 与 `upstream_model`；`alias.Provider` 在非流式与流式路径均用于选择 Provider；`request_logs.provider`、`gateway_requests_total`、`gateway_provider_requests_total` 记录实际命中渠道 | ADR-0004 方案 B 完整 Provider/模型/路由表模型与默认渠道、优先级语义仍待 R2 批准 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现，真实 Redis、多实例共享与故障注入/fail-open 恢复已验收 | 保留鉴权；补充 Key 生命周期及租户状态策略 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
-| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、GitHub Actions CI（含独立 `-race` job）与真实上游 Smoke Test 已通过 | 验证迁移失败回滚与校验和冲突；补端到端浏览器测试 |
+| 8 | 单元测试、集成测试、Docker Compose | 部分实现 | Compose 迁移和健康检查已在 WSL 验证；真实 PostgreSQL/Redis 集成测试、迁移执行器失败回滚与校验和冲突演练、GitHub Actions CI（含独立 `-race` job）与真实上游 Smoke Test 已通过 | 补端到端浏览器测试 |
 | 9 | 演示脚本和架构说明 | 部分实现 | `docs/architecture.md` 已记录模块结构与集成状态；无演示脚本 | 增加可重复演示脚本；持续补充运行验收证据 |
 
 **结论：** M1 尚不能标记为完成。当前最接近可用原型，但真实上游、多 Provider 运行验收、故障处理和测试证据仍不满足验收。
@@ -63,7 +63,7 @@
 | P0 | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化 | 已披露的残余风险；完整启动收敛仍延后 |
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
 | P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go`、`compose.yaml` | Compose 已绑定 `127.0.0.1:18090` 限制 `/metrics` 仅本机可达；生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子，并在反向代理层限制 `/metrics` 暴露来源 |
-| P1 | 单 Provider，路由字段未真正生效 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go` | 不满足多 Provider 验收 |
+| P1 | 双 Provider 静态路由已运行验收；ADR-0004 方案 B 完整数据模型与第二个商业上游凭据仍缺 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go`、`gateway/cmd/gateway/multi_provider_runtime_test.go` | 不满足方案 B 完整模型；默认示例仍仅配置 TokenHub 商业凭据 |
 | P1 | 限流已完成真实 Redis、多实例共享与故障注入/fail-open 恢复验收；仍缺 Redis 主备切换或集群故障演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/ratelimit_fault_injection_test.go` | 单机 Redis 故障恢复语义已验证；高可用切换场景仍需运行验证 |
 | P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |

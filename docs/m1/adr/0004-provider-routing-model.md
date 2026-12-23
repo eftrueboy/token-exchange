@@ -4,11 +4,11 @@
 **提出日期：** 2026-12-22
 **确认日期：** 2026-12-22
 **对应决策：** D-04
-**实施状态：** 未实施
+**实施状态：** 部分实施（配置注册表 + `model_aliases.provider` 静态路由已生效并通过双 Provider 运行验收；方案 B 完整表模型与迁移仍待 R2 批准）
 
 ## 1. 背景
 
-路线图要求 M1 接入至少两个 Provider，并完成基础模型路由。当前只有 TokenHub 实例，`model_aliases` 一个别名只能绑定一个 Provider，`provider` 字段没有真正用于选择上游。
+路线图要求 M1 接入至少两个 Provider，并完成基础模型路由。当前通过 `PROVIDERS_JSON` 注册 OpenAI Compatible Provider，`model_aliases.provider` 已用于静态选择上游并在非流式/流式路径记录实际命中渠道；默认示例仍仅配置 TokenHub 商业凭据，方案 B 的完整表模型与迁移尚未实施。
 
 ## 2. 约束
 
