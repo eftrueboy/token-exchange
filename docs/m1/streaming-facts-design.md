@@ -144,7 +144,7 @@
 
 - **首包前（200 未发送）**：最终化失败必须显式返回错误（事务与事实写入失败时返回 500，不返回 502 伪造上游错误）；此时 HTTP 状态仍可安全更改。
 - **首包后（200 已发送）**：不得再改 HTTP 状态码；最终化失败必须记录结构化错误日志（含 `request_id`、错误分类、不含敏感体）并递增事实持久化失败指标，触发告警；不得静默忽略。
-- **提交结果不确定**：不得假定事务未提交或盲目重放上游；由同一 `request_id`/`attempt_id` 的幂等最终化与查询确认。是否执行有限次重试（仅死锁/序列化失败/短暂连接错误、统一 10 秒预算）以及持续失败时是否 fail-stop 交由启动收敛处理，属于**待批准项**，不自行写入实现规则。
+- **提交结果不确定**：不得假定事务未提交或盲目重放上游；由同一 `request_id`/`attempt_id` 的幂等最终化与查询确认。是否执行有限次重试（仅死锁/序列化失败/短暂连接错误、统一 10 秒预算）以及持续失败时是否 fail-stop 交由启动收敛处理，属于**待批准项**，不自行写入实现规则（D-12 已确认 M1 不实施 fail-stop，见 §13）。
 - 当前 `partial-facts-scope.md` §2 已明确“事务自动重试、提交结果不确定查询确认、进程 fail-stop 延后”，因此上述为后续建议而非既有能力。
 
 ---
@@ -354,7 +354,7 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 - **主控窗口已执行并通过**：`go -C gateway test ./...`、`go -C gateway vet ./...`、`go -C gateway build ./...`，以及真实 PostgreSQL 测试复验。
 - **本集成窗口定向验证**：`go -C gateway test -count=1 ./internal/httpapi/...` PASS；`go -C gateway vet ./internal/httpapi/...` PASS。
 - 流式单元/HTTP 测试（当前代码中的实际名称）：`gateway/internal/modules/inference/service_test.go` 的 `TestStreamSuccess`、`TestStreamPreFirstChunkCancellation`、`TestStreamCancelDuringProviderCall`、`TestStreamCancelAfterProviderReturnsStream`、`TestStreamPreFirstChunkUpstreamError`、`TestStreamPreFirstChunkFinalizationFailure`、`TestStreamClientCancellationRetainsActualUsage`、`TestStreamWriteFailureRetainsUsage`、`TestStreamReadError`、`TestStreamUsageChunkPriority`、`TestStreamFinalizationFailureAfterHeaders`、`TestStreamTerminalErrorWithFinalizationFailureAfterHeaders`、`TestStreamPreFirstChunkOutcomeFacts`，`gateway/internal/httpapi/stream_test.go` 的 `TestStreamSuccessForwardsVerbatim`、`TestStreamPreFirstChunkErrorMapping`、`TestStreamAfterStartNeverWritesHTTPErrorStatus`，以及 `gateway/cmd/gateway/streaming_facts_regression_test.go` 的 `TestStreamingFactsHTTPRegressionPostgres`（HTTP 级流式事实回归）。原 `TestStreamFacts*` 为重构前历史命名，现已不存在。
-- 主控已执行并通过：`modules/facts/postgres_test.go` 的 4 个 `FinalizeStream` 并发/回滚/竞争用例与 HTTP 级流式事实回归，见 `docs/m1/test-plan.md` §32。仍未执行/未批准：进程退出收敛、004 生产迁移窗口、R2 独立审核与人工批准；方案 1 与 `contracts/facts.Service` 的 `FinalizeStream` 扩展已于 2026-12-24 经 D-11 复核确认（见 §12）。
+- 主控已执行并通过：`modules/facts/postgres_test.go` 的 4 个 `FinalizeStream` 并发/回滚/竞争用例与 HTTP 级流式事实回归，见 `docs/m1/test-plan.md` §32。进程退出收敛已由 D-12 决定 M1 披露接受、不实施 fail-stop（见 §13）；方案 1 与 `contracts/facts.Service` 的 `FinalizeStream` 扩展已于 2026-12-24 经 D-11 复核确认（见 §12）。仍未执行/未批准：004 生产迁移窗口、R2 独立审核与人工批准。
 
 ### 11.3 残留风险与未解决事项
 
@@ -368,4 +368,11 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
 - 负责人复核确认：M1 继续采用 **方案 1（零迁移）**，与 §10 已批准边界一致；取消口径沿用 §10 第 2 项——`request_logs.status='error'`、`error_code='client_cancelled'`，计入 `success_rate` 分母但不计成功；`usage_events.usage_source` 保持 `actual`/`unknown`/`invalid`，已确认合法 Usage 在取消后仍保留。
 - **方案 2（新增迁移 005）明确延后到 M2/M3** 计量计费阶段，本轮不创建 005、不新增 `stream`/`ttft_ms`/`error_type`/`usage_status` 列、不增加 CHECK 约束、不改主键与历史数据。
 - 已知差距（不得描述为已实现）：`docs/m1/adr/0005-cancellation-usage-semantics.md`（D-06）要求的独立 `cancelled` 终态与路线图 §4.2 G 要求的 `error_type`/`first_token_latency`/`stream`/`usage_status` 观测字段，在 M1 以 `request_logs.error_code` 与 `usage_events.usage_source` 等价表达；Admin 总览当前不展示按 `error_code` 的取消率细分与 TTFT。
-- 对应决策记录：`docs/m1/decisions.md` D-11。仍未批准事项不变：流式中途进程退出收敛/fail-stop、004 生产迁移维护窗口、R2 独立交叉审核与人工批准。
+- 对应决策记录：`docs/m1/decisions.md` D-11。流式中途进程退出收敛/fail-stop 由 D-12 定案（见 §13）；仍需批准：004 生产迁移维护窗口、R2 独立交叉审核与人工批准。
+
+## 13. 2026-12-24 D-12 进程退出收敛策略确认
+
+- 负责人选择 **方案 A**：M1 明确披露并接受「流式中途进程退出丢失未最终化事实」的残余风险，不新增 Schema、不引入 fail-stop、不实现优雅关闭或启动收敛；B（零迁移有限优雅关闭 + fail-stop）与 C（完整启动收敛）延后到 M2/M3，且 C 实施前须先关闭 `r2-simplified-review.md` v4 阻塞。
+- 代码现状保留 §10 第 6 项：首包后最终化失败仅记录结构化日志、指标与告警，不自动重试、不 fail-stop；`gateway/cmd/gateway/main.go` 无信号处理与优雅关闭。
+- 已提交事实不丢不重（10s 脱离取消上下文事务、004 唯一索引与幂等已验证）；未最终化的在途流式请求在进程退出时可能无痕丢失，必须作为已知 P0 残余风险在上线说明中持续披露，不得据此宣称 M1 已验收通过。
+- 对应决策记录：`docs/m1/decisions.md` D-12。本轮无代码、契约或 Schema 变更。

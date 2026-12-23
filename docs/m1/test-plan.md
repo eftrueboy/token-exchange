@@ -410,7 +410,7 @@
 - 本地 `-count=3` 重复运行、全量 `go test ./...`、`vet`、`build`、`git diff --check` 通过。
 - 文档对齐：§16.2 与 `streaming-facts-design.md` §11.2 中的 `TestStreamFacts*` 名称为重构前历史命名，当前等价覆盖位于 `modules/inference/service_test.go`（`TestStream*`）、`httpapi/stream_test.go` 及本新增 HTTP 级回归用例。
 - GitHub Actions `51432284611`（提交 `88c720b`）：`backend` 与 `race` 均 `success`，Linux/真实 PostgreSQL 17 下流式事实回归与 4 个 `FinalizeStream` 并发用例通过竞态检测。
-- 残余风险未变：流式中途进程退出丢未最终化事实仍依赖未批准的启动收敛/fail-stop；方案 1（零迁移）与取消口径已于 2026-12-24 经 D-11 复核确认，方案 2（迁移 005）与 `contracts/facts.Service` 进一步扩展延后到 M2/M3，本轮未实施。
+- 残余风险已由 D-12 定案：流式中途进程退出丢未最终化事实由 M1 披露接受、不实施 fail-stop，完整启动收敛延后到 M2/M3；方案 1（零迁移）与取消口径已于 2026-12-24 经 D-11 复核确认，方案 2（迁移 005）与 `contracts/facts.Service` 进一步扩展延后到 M2/M3，本轮未实施。
 
 ## 33. 敏感信息整改与真实上游故障/取消传播演练证据（2026-12-24）
 

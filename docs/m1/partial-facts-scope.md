@@ -29,7 +29,7 @@
 | Provider/路由数据模型、两个上游的真实路由 | 延后；继续使用 `model_aliases` 和单 Provider |
 | 价格版本关联、路由/价格快照、金额计算 | 延后 |
 | 启动收敛、定期对账、迟到 Usage 纠正、人工修复工作流 | 延后 |
-| 事务自动重试、提交结果不确定查询确认、进程 fail-stop | 延后；当前失败显式返回并记录日志 |
+| 事务自动重试、提交结果不确定查询确认、进程 fail-stop | 延后；当前失败显式返回并记录日志；D-12 确认 M1 披露接受流式中途进程退出残余风险，不实施 fail-stop |
 | 单实例 advisory lock、HA、fencing、Failover | 延后 |
 | 客户端 Idempotency-Key 与响应重放 | 延后 |
 | Usage 完整性状态、估算值和归一化 Token 列 | 延后；当前 `usage_source=actual` 可能表示完整或部分 Token |
