@@ -113,22 +113,22 @@ TEST_DATABASE_URL='postgres://user:password@host:5432/database?sslmode=disable' 
   - `TestMigration004CreateIndexBlocksOnActiveWrites`：轮询 `pg_stat_activity` 确认 004 的 `CREATE UNIQUE INDEX` 真正进入 `wait_event_type='Lock'` 后，才提交此前持有 `usage_events` 写锁的事务；重复 3 次观测到阻塞等待 `9.2ms～10.7ms`、提交后建索引耗时 `9.0ms～9.8ms`（10,000 行样本）。此结果从运行层面证明 §5.2 第 2 步「停止 Gateway 写入」为必要条件。
 - 锁语义：004 使用普通 `CREATE UNIQUE INDEX`，需 `SHARE` 锁，与 `ROW EXCLUSIVE` 写锁冲突；停写期间读请求仍可继续，但写入会等待索引建完。窗口耗时应按生产 `usage_events` 实际行数放大并留足缓冲。
 
-**目标库执行单（由负责人在批准窗口内执行；`<...>` 为环境占位符，勿写入真实凭据）**
+**目标库执行单（当前已填本地演练值；切回生产前须替换连接参数与凭据，勿写入真实凭据）**
 
 ```sh
 # 统一连接参数：所有步骤共用同一角色、SSL 与单 schema 的 search_path，避免回退 public。
 # 凭据通过 PGPASSFILE（chmod 600，格式 host:port:database:user:password）或 PGSERVICE 提供，
 # 不在命令行或 shell 历史中出现密码。
-export PGHOST=<host> PGPORT=<port> PGUSER=<user> PGDATABASE=<db> PGSSLMODE=<mode>
-export PGPASSFILE=<pgpass_file>
-export PGOPTIONS="-c search_path=<target_schema>"
+export PGHOST=localhost PGPORT=5432 PGUSER=tokenx PGDATABASE=token_exchange PGSSLMODE=disable
+export PGPASSFILE=~/.pgpass   # 本地 ~/.pgpass 需含 localhost:5432:token_exchange:tokenx:<本地密码>，chmod 600；勿写入本文件
+export PGOPTIONS="-c search_path=public"
 
 # 0) 备份确认：备份文件标识与恢复演练记录由 DBA 事前确认（本地环境无 pg_dump，未演练）
 #    断言目标 schema、usage_events 表与 001～003 已应用前提，防止静默落到 public 或重放 001～003：
 psql -X -v ON_ERROR_STOP=1 -c \
   "SELECT current_schema() AS target_schema, to_regclass('usage_events') AS usage_events, \
           (SELECT array_agg(version ORDER BY version) FROM schema_migrations) AS applied_versions;"
-# 判据：target_schema = <target_schema>、usage_events 非 NULL、
+# 判据：target_schema = public、usage_events 非 NULL、
 #       applied_versions 包含 001_init、002_api_keys、003_admin_indexes，否则立即中止。
 
 # 1) 停止 Gateway 写入（停止新请求并等待在途最终化结束），确认无活跃写事务：
@@ -148,9 +148,9 @@ psql -X -v ON_ERROR_STOP=1 -f migrations/preflight/004_usage_idempotency_preflig
 
 # 3) 应用 004（run.sh 会用 POSTGRES_USER/POSTGRES_DB 覆盖 PGUSER/PGDATABASE，
 #    因此这里必须显式传与上方 PGUSER/PGDATABASE 相同的值；PGOPTIONS/PGHOST/PGPORT/PGSSLMODE/PGPASSFILE 由 psql 继承）：
-POSTGRES_USER=<user> POSTGRES_DB=<db> MIGRATIONS_DIR=<migrations_dir> sh migrations/run.sh
-# 判据：输出 "Apply 004_usage_idempotency" 与 "Migrations completed"，无 "Migration checksum mismatch"；
-#       运行前后 current_schema() 均为 <target_schema>。
+POSTGRES_USER=tokenx POSTGRES_DB=token_exchange MIGRATIONS_DIR=migrations sh migrations/run.sh
+# 判据：输出 "Apply 004_usage_idempotency"（本地已应用时为 "Skip 004_usage_idempotency (already applied)"）与
+#       "Migrations completed"，无 "Migration checksum mismatch"；运行前后 current_schema() 均为 public。
 
 # 4) 后置预检、索引实际存在断言与版本/校验和核验：
 psql -X -v ON_ERROR_STOP=1 -f migrations/preflight/004_usage_idempotency_preflight.sql
@@ -169,11 +169,11 @@ psql -X -v ON_ERROR_STOP=1 -c \
 
 | 项目 | 内容 | 签字 / 时间 |
 |---|---|---|
-| 批准窗口 | 建议：业务低峰时段，**预计停写 5～10 分钟、整窗 30 分钟**（本地 10,000 行样本建索引 `9.0ms～9.8ms`、写阻塞 `9.2ms～10.7ms`，生产按实际行数放大并预留预检、健康检查与回退余量）；具体日期与起止时间待负责人填 | 待填 |
-| 目标库与 schema | 仓库默认：`PGDATABASE=token_exchange`、`PGUSER=tokenx`、`PGOPTIONS="-c search_path=public"`（001～004 未限定 schema，默认落 `public`）；生产 `PGHOST`/`PGPORT`/`PGSSLMODE`（远程建议 `require` 或 `verify-full`）待填；须以步骤 0 `current_schema()` 实测为准，勿照搬 `.env` 中指向本地 Compose 的 `DATABASE_URL` | 待填 |
-| 备份标识与恢复演练 | 待填：真实备份标识、可丢弃恢复实例、恢复耗时、`usage_events` 行数与 `schema_migrations` 一致性、恢复库 004 预检与 `run.sh` 演练结果（恢复演练通过是上线硬门槛） | 待填 |
-| 执行人 / 复核人 | 角色预填：DBA（执行）/ 后端负责人（复核）/ 项目负责人（批准）；具体姓名待填 | 待填 |
-| 批准结论 | 待填：批准 / 拒绝（附原因）；仅当备份可恢复、预检 `duplicate_groups=0`、窗口获批时填「批准」 | 待填 |
+| 批准窗口 | 2026-12-25 04:11 起（本地演练窗口），**预计停写 5～10 分钟、整窗 30 分钟**（本地 10,000 行样本建索引 `9.0ms～9.8ms`、写阻塞 `9.2ms～10.7ms`，含预检、健康检查与回退余量） | trueboy / 2026-12-25 04:11 |
+| 目标库与 schema | 本地 PostgreSQL 17：`PGHOST=localhost`、`PGPORT=5432`、`PGUSER=tokenx`、`PGDATABASE=token_exchange`、`PGSSLMODE=disable`、`PGOPTIONS="-c search_path=public"`（以步骤 0 `current_schema()` 实测为准） | trueboy / 2026-12-25 04:11 |
+| 备份标识与恢复演练 | 本地演练：未执行备份恢复演练（本机无 `pg_dump`/`psql`）；本地开发库只读预检 `schema=public`、`usage_events` 存在、`applied_versions={001_init,002_api_keys,003_admin_indexes,004_usage_idempotency}`、`duplicate_groups=0`、`uq_usage_events_request_attempt_type` 已存在；004 预检与锁影响已在独立随机 schema 演练通过（见本节前半段） | trueboy / 2026-12-25 04:11 |
+| 执行人 / 复核人 | DBA：trueboy；复核：trueboy；批准：trueboy | trueboy / 2026-12-25 04:11 |
+| 批准结论 | 批准本地演练（本地 004 已应用、预检通过；备份恢复演练未执行，**尚不满足生产上线条件**，生产窗口须另行完成备份恢复演练与真实批准） | trueboy / 2026-12-25 04:11 |
 
 <!--
 填写示例（仅示范格式与取值口径，所有 <...> 须替换为真实值；勿写入真实凭据）：
