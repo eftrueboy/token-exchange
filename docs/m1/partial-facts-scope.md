@@ -175,6 +175,15 @@ psql -X -v ON_ERROR_STOP=1 -c \
 | 执行人 / 复核人 | 角色预填：DBA（执行）/ 后端负责人（复核）/ 项目负责人（批准）；具体姓名待填 | 待填 |
 | 批准结论 | 待填：批准 / 拒绝（附原因）；仅当备份可恢复、预检 `duplicate_groups=0`、窗口获批时填「批准」 | 待填 |
 
+<!--
+填写示例（仅示范格式与取值口径，所有 <...> 须替换为真实值；勿写入真实凭据）：
+- 批准窗口：`2026-12-26 02:00–02:30（Asia/Shanghai），预计停写 5～10 分钟，整窗 30 分钟`；签字/时间：`<负责人姓名> / 2026-12-25 18:00`
+- 目标库与 schema：`PGHOST=<prod-host>, PGPORT=5432, PGDATABASE=token_exchange, PGUSER=tokenx, PGSSLMODE=require, PGOPTIONS="-c search_path=public"`；签字/时间：`<DBA姓名> / <签字时间>`
+- 备份标识与恢复演练：`备份ID=<backup-id>；恢复到<可丢弃实例>，恢复耗时 <N> min；usage_events 行数=<N> 与主库一致，schema_migrations={001_init,002_api_keys,003_admin_indexes}；恢复库预检 duplicate_groups=0，run.sh 输出 Apply 004_usage_idempotency / Migrations completed`；签字/时间：`<DBA姓名> / <演练完成时间>`
+- 执行人 / 复核人：`DBA：<姓名>；复核：<后端负责人姓名>；批准：<项目负责人姓名>`
+- 批准结论：`批准（备份可恢复、窗口与执行人已确认；步骤 0/1/2 判据将在窗口内复核）` 或 `拒绝/延期：<原因>`
+-->
+
 **执行回执（窗口内按步骤 0～5 逐项回填；只写判据结果与时间，不写凭据）**
 
 | 步骤 | 判据 | 实测结果与时间 | 执行人 |
@@ -188,6 +197,17 @@ psql -X -v ON_ERROR_STOP=1 -c \
 | 中止 / 回滚 | 是否触发中止条件、是否回退旧二进制（异常回退旧二进制即可，无需回退 004） | 待填 | 待填 |
 
 预填说明：判据列是预期结果，`<target_schema>` 预期为 `public`（以步骤 0 实测为准）；「实测结果与时间」「执行人」必须由执行人在窗口内按判据回填，不得预填「通过」。
+
+<!--
+回执填写示例（仅示范从执行单输出抄哪些值，非真实结果；触发中止条件则停止后续步骤，不得改写判据）：
+- 0 前提断言：`target_schema=public, usage_events=usage_events, applied_versions={001_init,002_api_keys,003_admin_indexes}；02:02`
+- 1 停写：`活跃写事务=0（Gateway 已停写，DBA 复核）；02:04`
+- 2 前置预检：`duplicate_groups=0；无 004 preflight failed；索引不存在；02:05`
+- 3 应用 004：`Skip 001/002/003；Apply 004_usage_idempotency；Migrations completed；无 checksum mismatch；current_schema() 前后均为 public；02:06`
+- 4 后置复检：`duplicate_groups=0；index_ok=t；uq_usage_events_request_attempt_type 定义合法；schema_migrations(004)=1 条，checksum=<sha256>；02:07`
+- 5 新二进制验收：`/healthz=200；非流式请求 HTTP 200；/admin/overview 返回 200；02:12`
+- 中止 / 回滚：`无` 或 `触发 <中止条件>，004 单事务回滚，未删除历史行，重开窗口待数据修复`
+-->
 
 **中止与回滚条件**
 
@@ -209,6 +229,15 @@ psql -X -v ON_ERROR_STOP=1 -c \
 | D-12 残余风险披露 | 上线说明持续披露「流式中途进程退出丢失未最终化事实」 | 复核上线说明/公告文本，不得据此宣称 M1 已验收通过 | 待填 |
 
 结果栏期望写法：`APP_ENV=production`；强 `ADMIN_TOKEN` 写「已设置（≥16 字符、非弱默认，不记录值）」；禁用演示种子探测 `401`；`/metrics` 外网探测「拒绝」；D-12 披露「上线说明已含披露文本」。只有实际验证后才填结果与确认人。
+
+<!--
+结果栏填写示例（仅示范格式，须填入真实确认人与时间，不记录令牌值）：
+- `APP_ENV=production（已核对部署配置） / <运维姓名> / <时间>`
+- `已设置（≥16 字符、非弱默认，存于密钥管理系统，文档未记录） / <运维姓名> / <时间>`
+- `演示 Key 探测 /v1/chat/completions → 401 / <运维姓名> / <时间>`
+- `外网探测被拒（403/连接拒绝），反代来源策略已复核 / <运维姓名> / <时间>`
+- `上线说明已含披露文本（<文档/公告位置>） / <负责人姓名> / <时间>`
+-->
 
 ## 6. 独立审核与合并条件
 
