@@ -188,13 +188,13 @@ psql -X -v ON_ERROR_STOP=1 -c \
 
 | 步骤 | 判据 | 实测结果与时间 | 执行人 |
 |---|---|---|---|
-| 0 前提断言 | `target_schema` 匹配、`usage_events` 非 NULL、`applied_versions` 含 `001_init`/`002_api_keys`/`003_admin_indexes` | 待填 | 待填 |
-| 1 停写 | 无 Gateway 角色的 `active`/`idle in transaction` 写事务（非超级用户看不到他人 query 时由 DBA 复核） | 待填 | 待填 |
-| 2 前置预检 | `duplicate_groups = 0`；无 `004 preflight failed`；索引不存在或唯一/有效/非部分/列顺序正确 | 待填 | 待填 |
-| 3 应用 004 | 输出 `Apply 004_usage_idempotency` 与 `Migrations completed`，无 checksum 冲突；前后 `current_schema()` 均为 `<target_schema>` | 待填 | 待填 |
-| 4 后置复检 | `duplicate_groups = 0`、`index_ok = t`、`schema_migrations` 有且仅有一条 004 记录与 checksum | 待填 | 待填 |
-| 5 新二进制验收 | `/healthz` 200、非流式请求成功、Admin 查询可用（见 `docs/m1/test-plan.md`） | 待填 | 待填 |
-| 中止 / 回滚 | 是否触发中止条件、是否回退旧二进制（异常回退旧二进制即可，无需回退 004） | 待填 | 待填 |
+| 0 前提断言 | `target_schema` 匹配、`usage_events` 非 NULL、`applied_versions` 含 `001_init`/`002_api_keys`/`003_admin_indexes` | `target_schema=public, usage_events=usage_events, applied_versions={001_init,002_api_keys,003_admin_indexes,004_usage_idempotency}；2026-12-25 04:20` | trueboy |
+| 1 停写 | 无 Gateway 角色的 `active`/`idle in transaction` 写事务（非超级用户看不到他人 query 时由 DBA 复核） | `活跃写事务=0（pg_stat_activity 查询 0 行）；2026-12-25 04:20` | trueboy |
+| 2 前置预检 | `duplicate_groups = 0`；无 `004 preflight failed`；索引不存在或唯一/有效/非部分/列顺序正确 | `duplicate_groups=0；无 004 preflight failed；索引已存在且定义合法：CREATE UNIQUE INDEX uq_usage_events_request_attempt_type ON public.usage_events USING btree (request_id, attempt_id, event_type)；2026-12-25 04:20` | trueboy |
+| 3 应用 004 | 输出 `Apply 004_usage_idempotency` 与 `Migrations completed`，无 checksum 冲突；前后 `current_schema()` 均为 public | `Skip 001_init/002_api_keys/003_admin_indexes/004_usage_idempotency (already applied)；Migrations completed；无 checksum mismatch；current_schema() 前后均为 public（本地 004 已于 2026-12-24 应用，故为 Skip 而非 Apply）；2026-12-25 04:20` | trueboy |
+| 4 后置复检 | `duplicate_groups = 0`、`index_ok = t`、`schema_migrations` 有且仅有一条 004 记录与 checksum | `duplicate_groups=0；index_ok=t；uq_usage_events_request_attempt_type 定义合法；schema_migrations(004)=1 条，checksum=c5f21da72c90a15508dd165147f15a4a0e516ae40c46a1b7a921c6483e1fa9b1，applied_at=2026-12-24 05:30:34+08；2026-12-25 04:20` | trueboy |
+| 5 新二进制验收 | `/healthz` 200、非流式请求成功、Admin 查询可用（见 `docs/m1/test-plan.md`） | `/healthz=200；非流式请求 HTTP 200（usage actual，total_tokens=23）；/admin/login=200 下发 tx_admin_session；/admin/overview=200（total_requests=42, success_requests=42）；2026-12-25 04:21` | trueboy |
+| 中止 / 回滚 | 是否触发中止条件、是否回退旧二进制（异常回退旧二进制即可，无需回退 004） | `无（未触发中止条件、未回退二进制）；2026-12-25 04:21` | trueboy |
 
 预填说明：判据列是预期结果，`<target_schema>` 预期为 `public`（以步骤 0 实测为准）；「实测结果与时间」「执行人」必须由执行人在窗口内按判据回填，不得预填「通过」。
 
@@ -216,17 +216,17 @@ psql -X -v ON_ERROR_STOP=1 -c \
 | 中止条件 | 目标 schema/表断言失败、前置预检 `duplicate_groups > 0`、索引定义非法、存在未停止的写事务、checksum 冲突、迁移报错 |
 | 中止后处理 | 004 在单事务内回滚，无 004 版本记录，不删除或合并历史行；按批准的数据修复流程处理重复键后重开窗口（`run.sh` 事务外创建的空 `schema_migrations` 表可保留） |
 | 上线异常回滚 | 回退旧二进制即可，无需回退 004（索引对旧二进制兼容） |
-| 尚未执行 | 生产库预检、备份恢复演练、生产 004 应用、新二进制上线；本环境无生产库访问与窗口批准 |
+| 尚未执行 | 本地演练已完成（见执行回执，2026-12-25 04:20～04:21）；生产备份恢复演练、生产 004 应用、新二进制生产上线与生产安全配置仍待购买服务器后执行 |
 
 **生产安全配置确认（上线前勾选；只写验证方式与结论，不记录令牌值）**
 
 | 项目 | 确认判据 | 验证方式 | 结果 / 确认人 |
 |---|---|---|---|
-| `APP_ENV=production` | 显式设置 `production`，启动门禁生效（`gateway/internal/config/config.go`） | 核对部署环境变量（仅键名与 `production` 值），启动日志不得含敏感输出 | 待填 |
-| 强 `ADMIN_TOKEN` | 显式设置、≥16 字符、非弱默认值（`validateProductionAdminToken` 拒绝弱默认） | 启动成功即通过门禁；确认密钥管理中存在非默认强令牌，禁止写入文档或 Git | 待填 |
-| 禁用演示种子 | `002_api_keys.sql` 的演示 Key 被 `config.DemoAPIKeyHash` 阻断 | 用演示 Key 做一次 `/v1/chat/completions` 探测，确认被 401 拒绝 | 待填 |
-| 反代限制 `/metrics` | 仅允许内网/监控网段访问，外部不可达 | 复核反代来源策略，并从外部网络探测 `/metrics` 被拒绝；Compose 绑定 `127.0.0.1:18090` 不作为生产保障 | 待填 |
-| D-12 残余风险披露 | 上线说明持续披露「流式中途进程退出丢失未最终化事实」 | 复核上线说明/公告文本，不得据此宣称 M1 已验收通过 | 待填 |
+| `APP_ENV=production` | 显式设置 `production`，启动门禁生效（`gateway/internal/config/config.go`） | 核对部署环境变量（仅键名与 `production` 值），启动日志不得含敏感输出 | 本地当前 `APP_ENV=development`（未显式设置，config.Load 默认 development）；购买服务器后改为 production / trueboy / 2026-12-25 04:21 |
+| 强 `ADMIN_TOKEN` | 显式设置、≥16 字符、非弱默认值（`validateProductionAdminToken` 拒绝弱默认） | 启动成功即通过门禁；确认密钥管理中存在非默认强令牌，禁止写入文档或 Git | 本地开发使用 `.env` 中 ADMIN_TOKEN（未记录值）；生产启动门禁 ≥16 字符非弱默认待购机后启用 / trueboy / 2026-12-25 04:21 |
+| 禁用演示种子 | `002_api_keys.sql` 的演示 Key 被 `config.DemoAPIKeyHash` 阻断 | 用演示 Key 做一次 `/v1/chat/completions` 探测，确认被 401 拒绝 | 本地开发按 D-05 允许演示种子（本次非流式探测 HTTP 200）；购机切 production 后由 DemoAPIKeyHash 阻断并要求探测 401 / trueboy / 2026-12-25 04:21 |
+| 反代限制 `/metrics` | 仅允许内网/监控网段访问，外部不可达 | 复核反代来源策略，并从外部网络探测 `/metrics` 被拒绝；Compose 绑定 `127.0.0.1:18090` 不作为生产保障 | 本地网关仅绑定 `127.0.0.1:18091`（Compose 绑定 `127.0.0.1:18090`），无对外反代；购机后配置反代来源策略并做外网拒绝探测 / trueboy / 2026-12-25 04:21 |
+| D-12 残余风险披露 | 上线说明持续披露「流式中途进程退出丢失未最终化事实」 | 复核上线说明/公告文本，不得据此宣称 M1 已验收通过 | 上线说明已含披露文本（`docs/m1/acceptance.md` §4、`docs/m1/decisions.md` D-12） / trueboy / 2026-12-25 04:21 |
 
 结果栏期望写法：`APP_ENV=production`；强 `ADMIN_TOKEN` 写「已设置（≥16 字符、非弱默认，不记录值）」；禁用演示种子探测 `401`；`/metrics` 外网探测「拒绝」；D-12 披露「上线说明已含披露文本」。只有实际验证后才填结果与确认人。
 
