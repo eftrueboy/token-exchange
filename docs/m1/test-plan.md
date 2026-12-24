@@ -424,7 +424,7 @@
   - `upstream_4xx_is_sanitized_and_health_neutral`：连续 3 次非法凭据真实 401（超过连续 3 次降级的健康阈值），断言每次 502、`upstream error: upstream status 4xx`、不含内部 `provider error:` 前缀与凭据/prompt/URL、failure 指标 +3，且 `healthy=1`、`degraded=0`、`unavailable=0`。
 - 本地真实 PostgreSQL 17 + 真实 TokenHub（模型 `hy4`）执行定向演练 3/3 PASS；全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。独立只读审核发现并闭环了失败输出凭据泄露、取消读取路径、超时分类证据与 4xx 健康阈值有效性 4 项问题。
 - GitHub Actions `51435636211`（提交 `aa269f5`）：`backend` 与 `race` 均 `completed/success`，Linux/真实 PostgreSQL 17 与 Redis 7 下竞态检测通过，真实上游门控用例在 CI 中按预期跳过。
-- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；真实上游流式中途断开传播；第二个商业上游凭据 `PROVIDER_B_*`。
+- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；真实上游流式中途断开传播（已由 §36 补齐）；第二个商业上游凭据 `PROVIDER_B_*`。
 
 ## 34. 004 生产迁移预检演练与维护窗口执行单（2026-12-24）
 
@@ -452,3 +452,12 @@
 - 前端检查：`npm --prefix web run lint`（0 errors / 5 既有 warnings）、`npm --prefix web run build`（退出码 0）。
 - 文档基线刷新：`docs/m1/state-machines.md` §1-4 按当前代码实现更新（§5 标为后续阶段目标模型）、`docs/m1/acceptance.md` §1 基线快照、`docs/m1/test-plan.md` §1 测试现状、`web/README.md`。
 - 未执行：前端自动化单测/Playwright 回归、生产环境端到端验收、生产库 004 预检与维护窗口。
+
+## 36. 真实上游流式中途断开传播演练（2026-12-24）
+
+- `gateway/cmd/gateway/real_upstream_fault_integration_test.go` 新增 `newRealUpstreamCutProxy` 与 `TestRealUpstreamMidStreamDisconnectIntegration`（`PROVIDER_REAL_UPSTREAM=1` + `PROVIDER_A_*` 门控，独立随机 schema、真实 PostgreSQL 事实落库，CI 未设置门控变量时自动跳过）：
+  - 本地受控代理把真实 TokenHub（`hy4`）的 SSE 响应逐行转发给网关，收到首条非 `[DONE]` 的 `data:` 行后先递增 `cutCount` 再 Hijack 关闭连接，模拟真实上游流式中途 abruptly 断开；上游非 200 或建连失败会原样返回并使 `cutCount=0` 失败，防止假通过。
+  - 断言：HTTP 200 + `text/event-stream` 已发出、客户端收到真实 `data:` 且无伪造 `data: [DONE]`、`request_logs` 为 `error/200/upstream_disconnect|upstream_read_error`、`usage_events` 有且仅有一条 `actual|unknown|invalid` 事实、`gateway_provider_requests_total{result=failure}` +1 且 `success` +0、单次中断低于降级阈值故 `healthy=1`/`degraded=0`/`unavailable=0`；输出经 `redactRuntimeSecrets` 脱敏。
+- 本地真实 PostgreSQL 17 + 真实 TokenHub 定向 `-count=5` 全部 PASS，稳定观测 `cut_count=1 status=error http_status=200 error_code=upstream_disconnect usage_source=unknown usage_count=1`（0.76s～1.15s/次）。全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。
+- 独立只读审核发现并闭环：`cutCount.Add(1)` 与 `conn.Close()` 的时序竞态、代理 client 超时大于测试预算与无界 `<-done`、`usage_source` 未覆盖 `invalid`、`Content-Type` 未断言。
+- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；生产环境真实上游断连演练；第二个商业上游凭据 `PROVIDER_B_*`。

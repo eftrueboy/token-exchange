@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,4 +246,209 @@ func TestRealUpstreamFaultAndCancellationIntegration(t *testing.T) {
 			t.Fatalf("provider unavailable gauge = %v, want 0 (4xx is health-neutral)", got)
 		}
 	})
+}
+
+// newRealUpstreamCutProxy forwards a streaming request to the real upstream and
+// hijacks/closes the client connection immediately after the first SSE data
+// line from that upstream. It produces a genuine mid-stream disconnect without
+// modifying production code or the upstream service.
+func newRealUpstreamCutProxy(t *testing.T, upstreamBaseURL string, cutCount *atomic.Int32) *httptest.Server {
+	t.Helper()
+	target, err := url.Parse(strings.TrimRight(upstreamBaseURL, "/") + "/chat/completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamClient := &http.Client{Timeout: 30 * time.Second}
+	t.Cleanup(upstreamClient.CloseIdleConnections)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Helper()
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "upstream request", http.StatusBadGateway)
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		upReq.Header.Set("Accept", "text/event-stream")
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			upReq.Header.Set("Authorization", auth)
+		}
+		upResp, err := upstreamClient.Do(upReq)
+		if err != nil {
+			http.Error(w, "upstream dial", http.StatusBadGateway)
+			return
+		}
+		defer upResp.Body.Close()
+		if upResp.StatusCode != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(upResp.StatusCode)
+			_, _ = io.Copy(w, upResp.Body)
+			return
+		}
+		for key, values := range upResp.Header {
+			if strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Transfer-Encoding") || strings.EqualFold(key, "Connection") {
+				continue
+			}
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Errorf("cut proxy does not support Flusher")
+			return
+		}
+		reader := bufio.NewReader(upResp.Body)
+		for {
+			line, rerr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				if _, werr := w.Write(line); werr != nil {
+					return
+				}
+				flusher.Flush()
+				trimmed := strings.TrimSpace(string(line))
+				if strings.HasPrefix(trimmed, "data:") && !strings.Contains(trimmed, "[DONE]") {
+					hijacker, ok := w.(http.Hijacker)
+					if !ok {
+						t.Errorf("cut proxy does not support Hijacker")
+						return
+					}
+					conn, _, herr := hijacker.Hijack()
+					if herr != nil {
+						t.Errorf("cut proxy hijack: %v", herr)
+						return
+					}
+					cutCount.Add(1)
+					_ = conn.Close()
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}))
+}
+
+func TestRealUpstreamMidStreamDisconnectIntegration(t *testing.T) {
+	baseURL, apiKey, model := realUpstreamEnv(t)
+	pool, dsn := newMultiProviderTestSchema(t)
+	ctx := context.Background()
+	rawKey := seedRuntimeAPIKey(t, pool)
+
+	const sensitiveMarker = "SECRET_REAL_MIDSTREAM_PROMPT"
+	redact := func(text string) string {
+		return redactRuntimeSecrets(text, baseURL, apiKey, sensitiveMarker)
+	}
+	assertNoSecret := func(t *testing.T, text string) {
+		t.Helper()
+		for _, secret := range []string{baseURL, apiKey, sensitiveMarker} {
+			if secret != "" && strings.Contains(text, secret) {
+				t.Fatalf("output leaked sensitive data: %s", redact(text))
+			}
+		}
+	}
+
+	var cutCount atomic.Int32
+	proxy := newRealUpstreamCutProxy(t, baseURL, &cutCount)
+	t.Cleanup(proxy.Close)
+
+	providerName := "tokenhub-real-midstream-cut"
+	alias := "real-midstream-cut"
+	// The proxy injects the real Authorization header from the gateway provider,
+	// so the gateway only needs to point at the local cutting proxy.
+	t.Setenv("PROVIDERS_JSON", fmt.Sprintf(`[{"name":%q,"baseURL":%q,"apiKey":%q}]`, providerName, proxy.URL, apiKey))
+	t.Setenv("PROVIDER_NON_STREAM_TIMEOUT", "30s")
+	t.Setenv("PROVIDER_STREAM_IDLE_TIMEOUT", "30s")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(redact(err.Error()))
+	}
+	handler := newMultiProviderRuntimeHandler(t, ctx, dsn, cfg)
+	if _, err := pool.Exec(ctx, `INSERT INTO model_aliases(alias, provider, upstream_model) VALUES ($1,$2,$3)`,
+		alias, providerName, model); err != nil {
+		t.Fatal(err)
+	}
+	beforeSuccess := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "success"))
+	beforeFailure := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "failure"))
+
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"max_tokens":32,"messages":[{"role":"user","content":%q}]}`,
+		alias, sensitiveMarker)
+	callCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(callCtx)
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(recorder, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(50 * time.Second):
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("midstream disconnect handler did not exit after cancellation")
+		}
+		t.Fatal("midstream disconnect did not terminate within 50s")
+	}
+
+	if got := cutCount.Load(); got != 1 {
+		t.Fatalf("real upstream cut count = %d, want 1 (test did not exercise a mid-stream disconnect)", got)
+	}
+	responseBody := recorder.Body.String()
+	assertNoSecret(t, responseBody)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status/content-type = (%d,%q), want (200,text/event-stream); body=%q",
+			recorder.Code, recorder.Header().Get("Content-Type"), redact(responseBody))
+	}
+	if !strings.Contains(responseBody, "data:") {
+		t.Fatalf("expected real upstream SSE data before the cut, got %q", redact(responseBody))
+	}
+	if strings.Contains(responseBody, "data: [DONE]") {
+		t.Fatal("gateway forged [DONE] after an abrupt upstream disconnect")
+	}
+
+	var status, errorCode, usageSource string
+	var httpStatus, usageCount int
+	if err := pool.QueryRow(ctx, `SELECT status, COALESCE(http_status, 0), COALESCE(error_code, '') FROM request_logs WHERE model_alias=$1`,
+		alias).Scan(&status, &httpStatus, &errorCode); err != nil {
+		t.Fatalf("read request_logs(%s): %v", alias, err)
+	}
+	if status != "error" || httpStatus != http.StatusOK || (errorCode != "upstream_disconnect" && errorCode != "upstream_read_error") {
+		t.Fatalf("request_logs(%s) = (%s,%d,%q), want (error,200,upstream_disconnect|upstream_read_error)",
+			alias, status, httpStatus, errorCode)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(usage_source) FROM usage_events WHERE request_id IN
+		(SELECT request_id FROM request_logs WHERE model_alias=$1)`, alias).Scan(&usageCount, &usageSource); err != nil {
+		t.Fatalf("read usage_events(%s): %v", alias, err)
+	}
+	if usageCount != 1 || (usageSource != "actual" && usageSource != "unknown" && usageSource != "invalid") {
+		t.Fatalf("usage_events(%s) = (count=%d, usage_source=%q), want (1, actual|unknown|invalid)", alias, usageCount, usageSource)
+	}
+	if got := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "success")) - beforeSuccess; got != 0 {
+		t.Fatalf("provider success metric delta = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "failure")) - beforeFailure; got != 1 {
+		t.Fatalf("provider failure metric delta = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(observability.ProviderHealthState.WithLabelValues(providerName, "healthy")); got != 1 {
+		t.Fatalf("provider healthy gauge = %v, want 1 (single interruption below degraded threshold)", got)
+	}
+	if got := testutil.ToFloat64(observability.ProviderHealthState.WithLabelValues(providerName, "degraded")); got != 0 {
+		t.Fatalf("provider degraded gauge = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(observability.ProviderHealthState.WithLabelValues(providerName, "unavailable")); got != 0 {
+		t.Fatalf("provider unavailable gauge = %v, want 0", got)
+	}
+	t.Logf("real upstream mid-stream cut: cut_count=%d status=%s http_status=%d error_code=%s usage_source=%s usage_count=%d",
+		cutCount.Load(), status, httpStatus, errorCode, usageSource, usageCount)
 }

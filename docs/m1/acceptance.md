@@ -30,7 +30,7 @@
 | 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider；`inference.resolveProvider` 按 `model_aliases.provider` 静态选择；`TestMultiProviderRuntimeRoutingAndFactsPostgres` 与 `TestMultiProviderRuntimeRealUpstream` 已通过双 Provider 运行验收（含真实 TokenHub + 独立次级端点） | 配置第二个商业上游凭据做真实双上游验收（当前次级端点为本地 OpenAI 兼容桩，提供 `PROVIDER_B_*` 后同一用例即可覆盖）；自动 Failover 延后 |
 | 2 | 非流式和 SSE 均能工作 | 部分实现 | `gateway/internal/httpapi/chat_handler.go`；`gateway/internal/modules/provider/tokenhub.go` | 补充真实上游 SSE 首块、结束标记和异常响应测试；不能仅凭代码判定运行通过 |
 | 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage；`TestRealUpstreamFaultAndCancellationIntegration` 已验证真实上游取消传播与健康中性 | 补齐端到端浏览器交互与多尝试/Failover 场景下的取消传播 |
-| 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败；真实上游 `KindTimeout`、`4xx` 脱敏与被动健康中性已演练 | 明确重试边界与 Failover；仍缺真实上游流式中途断开传播演练 |
+| 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败；真实上游 `KindTimeout`、`4xx` 脱敏、被动健康中性及流式中途断开传播（真实 TokenHub SSE 首包后受控掐断，见 `docs/m1/test-plan.md` §36）均已演练 | 明确重试边界与 Failover |
 | 5 | 完成基础模型路由 | 部分实现 | `model_aliases` 单行映射到 `provider` 与 `upstream_model`；`alias.Provider` 在非流式与流式路径均用于选择 Provider；`request_logs.provider`、`gateway_requests_total`、`gateway_provider_requests_total` 记录实际命中渠道 | ADR-0004 方案 B 完整 Provider/模型/路由表模型与默认渠道、优先级语义仍待 R2 批准 |
 | 6 | API Key 鉴权和基础限流 | 部分实现 | `gateway/internal/modules/auth/`、`gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/server.go`；Redis RPM 已实现，真实 Redis、多实例共享与故障注入/fail-open 恢复已验收 | 保留鉴权；补充 Key 生命周期及租户状态策略 |
 | 7 | 记录请求日志和初步用量 | 部分实现 | `request_logs`、`usage_events`、Admin 查询 | 日志与用量事务边界、幂等、失败路径、取消路径、TTFT、error_type、usage_status |
