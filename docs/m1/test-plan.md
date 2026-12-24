@@ -468,4 +468,5 @@
 - 确定性隔离：CI 用运行时生成的 `E2E_ADMIN_TOKEN`；`web/e2e/stub-provider.mjs` 在本地 `127.0.0.1:18099` 提供 OpenAI 兼容非流式/SSE 响应，`PROVIDERS_JSON` 将 `001_init.sql` 已种子化的 `chat-default → tokenhub/hy4` 指向该桩，不依赖真实上游凭据或外网。
 - `web/e2e/console.spec.ts` 覆盖：Cookie 登录（含 Vite 代理 Origin 校验）→ Playground 非流式与 SSE 均返回 `usage: actual` → Requests/Usage/Models/Dashboard 事实视图与 `/admin/overview` 断言 → 注销回登录页；`web/.gitignore` 忽略 `test-results/` 与 `playwright-report/`。
 - 本地同构环境（桩 Provider + 网关 `18091` + Vite `5173`）验证：`1 passed (3.3s)`；首轮暴露 Ant Design 隐藏测量行 `tr.ant-table-measure-row` 导致表格断言失败，已改为 `tr:not(.ant-table-measure-row)` 后通过。前端 `lint`（0 errors / 5 既有 warnings）与 `build` 通过。
-- 未执行：前端组件级自动化单测、生产环境端到端回归；CI 三 job 结果以该提交对应的 GitHub Actions 运行为准。
+- GitHub Actions `51601360110`（提交 `42090c9`）：`backend`、`race`、`e2e` 三 job 均 `completed/success`，Linux/真实 PostgreSQL 17 + Redis 7 下 Playwright Chromium 端到端回归通过。
+- 未执行：前端组件级自动化单测、生产环境端到端回归。
