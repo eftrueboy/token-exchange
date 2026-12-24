@@ -157,3 +157,109 @@ jobs:
       - name: Go race tests
         working-directory: gateway
         run: go test -race -count=1 ./...
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: tokenx
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: token_exchange
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tokenx -d token_exchange"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Apply database migrations
+        run: |
+          for migration in migrations/[0-9][0-9][0-9]_*.sql; do
+            echo "Applying ${migration}"
+            PGPASSWORD=postgres psql -h 127.0.0.1 -U tokenx -d token_exchange -v ON_ERROR_STOP=1 -f "${migration}"
+          done
+
+      - name: Build gateway
+        working-directory: gateway
+        run: go build -o ../gateway-bin ./cmd/gateway
+
+      - name: Install frontend dependencies and Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run browser E2E regression
+        env:
+          E2E_ADMIN_TOKEN: ci-e2e-admin-${{ github.run_id }}
+        run: |
+          set -eu
+          export ADMIN_TOKEN="$E2E_ADMIN_TOKEN"
+          export DATABASE_URL="postgres://tokenx:postgres@127.0.0.1:5432/token_exchange?sslmode=disable"
+          export REDIS_ADDR="127.0.0.1:6379"
+          export GATEWAY_PORT="18090"
+          export APP_ENV="development"
+          export PROVIDERS_JSON='[{"name":"tokenhub","baseURL":"http://127.0.0.1:18099","apiKey":"e2e-stub-key"}]'
+          ./gateway-bin > /tmp/gateway-e2e.log 2>&1 &
+          gw_pid=$!
+          node web/e2e/stub-provider.mjs > /tmp/stub-e2e.log 2>&1 &
+          stub_pid=$!
+          npm --prefix web run dev > /tmp/vite-e2e.log 2>&1 &
+          vite_pid=$!
+          cleanup() {
+            kill "$gw_pid" "$stub_pid" "$vite_pid" 2>/dev/null || true
+            wait "$gw_pid" "$stub_pid" "$vite_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18090/healthz >/dev/null 2>&1 \
+               && curl -fsS http://127.0.0.1:5173/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18090/healthz >/dev/null
+          if npm --prefix web run test:e2e; then
+            echo "Browser E2E passed"
+          else
+            echo "--- gateway log ---"; tail -n 80 /tmp/gateway-e2e.log
+            echo "--- stub log ---"; tail -n 40 /tmp/stub-e2e.log
+            echo "--- vite log ---"; tail -n 40 /tmp/vite-e2e.log
+            exit 1
+          fi

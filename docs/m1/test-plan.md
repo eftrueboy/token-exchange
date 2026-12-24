@@ -8,10 +8,10 @@
 - 已有 `gateway/internal/httpapi/`、`gateway/internal/modules/` 与 `gateway/internal/contracts/` 下的单元、契约和 HTTP 测试；auth/routing/facts/adminapi 已有真实 PostgreSQL 集成测试。
 - GitHub Actions `.github/workflows/ci.yml` 包含 `backend`（`CGO_ENABLED=0`）与 `race`（`CGO_ENABLED=1`，`go test -race -count=1 ./...`）两个 job。
 - Compose 已包含迁移服务、版本与校验和记录，并有真实迁移执行器的失败回滚/校验和冲突/004 预检演练。
-- 前端无自动化单测或 Playwright 测试脚本；已通过 `npm run lint` / `npm run build` 与真实浏览器端到端验收（§35）。
+- 前端无自动化单测；已有 Playwright 端到端浏览器回归（`web/e2e/console.spec.ts`，CI `e2e` job 自动执行），并通过 `npm run lint` / `npm run build`（§35、§37）。
 - 生产数据库预检、备份恢复演练与维护窗口执行仍未执行（§34）。
 
-当前关键业务路径已有较完整自动化与运行证据，但生产迁移、性能基线与端到端浏览器回归尚未纳入 CI，且 D-12 已确认 M1 接受进程退出残余风险，不能据此把 M1 标记为已通过验收。
+当前关键业务路径已有较完整自动化与运行证据（端到端浏览器回归已纳入 CI `e2e` job），但生产迁移与正式性能基线仍未纳入 CI，且 D-12 已确认 M1 接受进程退出残余风险，不能据此把 M1 标记为已通过验收。
 
 ## 2. 测试分层
 
@@ -451,7 +451,7 @@
 - **演示脚本与性能采样**：新增 `scripts/demo.sh`（`sh -n` 通过，退出码 0），顺序执行 `/healthz`、非流式、SSE、Admin 总览，可选 `RUN_PERF=1` 有界并发采样。本地真实 TokenHub 执行结果：非流式 HTTP 200；SSE HTTP 200、`data_chunks=5`、`done_marker=1`；Admin `/admin/overview` 返回 `total_requests=25, success_requests=25, success_rate=100, usage_source_dist={"actual":22,"unknown":3}`。性能采样 `PERF_REQUESTS=12 PERF_CONCURRENCY=4 MAX_TOKENS=1`：`12/12` 成功、`avg_ms=1335.8`、`p50_ms=961.0`、`p95_ms=2366.5`、`max_ms=2853.3`（单次本地采样，主要由真实上游网络延迟主导，非正式基准）。
 - 前端检查：`npm --prefix web run lint`（0 errors / 5 既有 warnings）、`npm --prefix web run build`（退出码 0）。
 - 文档基线刷新：`docs/m1/state-machines.md` §1-4 按当前代码实现更新（§5 标为后续阶段目标模型）、`docs/m1/acceptance.md` §1 基线快照、`docs/m1/test-plan.md` §1 测试现状、`web/README.md`。
-- 未执行：前端自动化单测/Playwright 回归、生产环境端到端验收、生产库 004 预检与维护窗口。
+- 未执行：前端自动化单测、生产环境端到端验收、生产库 004 预检与维护窗口（Playwright 回归已由 §37 补齐）。
 
 ## 36. 真实上游流式中途断开传播演练（2026-12-24）
 
@@ -461,3 +461,11 @@
 - 本地真实 PostgreSQL 17 + 真实 TokenHub 定向 `-count=5` 全部 PASS，稳定观测 `cut_count=1 status=error http_status=200 error_code=upstream_disconnect usage_source=unknown usage_count=1`（0.76s～1.15s/次）。全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。
 - 独立只读审核发现并闭环：`cutCount.Add(1)` 与 `conn.Close()` 的时序竞态、代理 client 超时大于测试预算与无界 `<-done`、`usage_source` 未覆盖 `invalid`、`Content-Type` 未断言。
 - 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；生产环境真实上游断连演练；第二个商业上游凭据 `PROVIDER_B_*`。
+
+## 37. 端到端浏览器回归纳入 CI（2026-12-24）
+
+- 新增 `@playwright/test` 开发依赖与 `npm --prefix web run test:e2e`，配置 `web/playwright.config.ts`；`.github/workflows/ci.yml` 新增 `e2e` job（PostgreSQL 17 + Redis 7 服务、001～004 迁移、Gateway 构建、Chromium 缓存与安装、单 worker 串行执行、失败时输出服务日志）。
+- 确定性隔离：CI 用运行时生成的 `E2E_ADMIN_TOKEN`；`web/e2e/stub-provider.mjs` 在本地 `127.0.0.1:18099` 提供 OpenAI 兼容非流式/SSE 响应，`PROVIDERS_JSON` 将 `001_init.sql` 已种子化的 `chat-default → tokenhub/hy4` 指向该桩，不依赖真实上游凭据或外网。
+- `web/e2e/console.spec.ts` 覆盖：Cookie 登录（含 Vite 代理 Origin 校验）→ Playground 非流式与 SSE 均返回 `usage: actual` → Requests/Usage/Models/Dashboard 事实视图与 `/admin/overview` 断言 → 注销回登录页；`web/.gitignore` 忽略 `test-results/` 与 `playwright-report/`。
+- 本地同构环境（桩 Provider + 网关 `18091` + Vite `5173`）验证：`1 passed (3.3s)`；首轮暴露 Ant Design 隐藏测量行 `tr.ant-table-measure-row` 导致表格断言失败，已改为 `tr:not(.ant-table-measure-row)` 后通过。前端 `lint`（0 errors / 5 既有 warnings）与 `build` 通过。
+- 未执行：前端组件级自动化单测、生产环境端到端回归；CI 三 job 结果以该提交对应的 GitHub Actions 运行为准。

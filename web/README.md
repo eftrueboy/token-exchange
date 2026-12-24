@@ -19,4 +19,6 @@ sh scripts/demo.sh                     # 冒烟演示（非流式 + SSE + Admin 
 RUN_PERF=1 PERF_REQUESTS=12 PERF_CONCURRENCY=4 sh scripts/demo.sh
 ```
 
-端到端浏览器验收证据见 `docs/m1/test-plan.md` §35。
+Playwright 端到端浏览器回归位于 `web/e2e/console.spec.ts`，由 CI `e2e` job 自动执行（本地桩 Provider + PostgreSQL/Redis，不依赖真实上游凭据）。本地运行需先安装 `npx playwright install chromium`，并启动网关、桩 Provider（`node web/e2e/stub-provider.mjs`）与 Vite，然后执行 `E2E_ADMIN_TOKEN=<token> npm --prefix web run test:e2e`。
+
+端到端浏览器验收与 CI 回归证据见 `docs/m1/test-plan.md` §35、§37。
