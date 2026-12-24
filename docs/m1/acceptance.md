@@ -27,7 +27,7 @@
 
 | # | 验收项 | 状态 | 代码证据 | 缺口与通过条件 |
 |---|---|---|---|---|
-| 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider；`inference.resolveProvider` 按 `model_aliases.provider` 静态选择；`TestMultiProviderRuntimeRoutingAndFactsPostgres` 与 `TestMultiProviderRuntimeRealUpstream` 已通过双 Provider 运行验收（含真实 TokenHub + 独立次级端点） | 配置第二个商业上游凭据做真实双上游验收（当前次级端点为本地 OpenAI 兼容桩，提供 `PROVIDER_B_*` 后同一用例即可覆盖）；自动 Failover 延后 |
+| 1 | 统一 API 访问至少两个 Provider | 部分实现 | `PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider；`inference.resolveProvider` 按 `model_aliases.provider` 静态选择；`TestMultiProviderRuntimeRoutingAndFactsPostgres` 与 `TestMultiProviderRuntimeRealUpstream` 已通过双 Provider 运行验收（含真实 TokenHub + 独立次级端点；2026-12-25 另以同一真实 TokenHub 作 `PROVIDER_B_*` 临时替身完成双 Provider 身份与独立事实/指标全链路演练，见 `docs/m1/test-plan.md` §38） | 配置第二个**独立商业**上游凭据做真实双上游验收（当前 `PROVIDER_B_*` 为同一真实 TokenHub 替身或本地桩，替换后同一用例即可覆盖）；自动 Failover 延后 |
 | 2 | 非流式和 SSE 均能工作 | 部分实现 | `gateway/internal/httpapi/chat_handler.go`；`gateway/internal/modules/provider/tokenhub.go` | 补充真实上游 SSE 首块、结束标记和异常响应测试；不能仅凭代码判定运行通过 |
 | 3 | 客户端取消时上游正确取消 | 部分实现 | 请求使用 `r.Context()`；流式取消已落 `error + client_cancelled` 并保留合法 Usage；`TestRealUpstreamFaultAndCancellationIntegration` 已验证真实上游取消传播与健康中性 | 补齐端到端浏览器交互与多尝试/Failover 场景下的取消传播 |
 | 4 | 处理上游超时、错误和断开 | 部分实现 | 响应头 30s、非流式总超时默认 60s、流式空闲超时默认 120s（可配置）；结构化 Provider 错误分类与脱敏；流式已分类取消、断开和读写失败；真实上游 `KindTimeout`、`4xx` 脱敏、被动健康中性及流式中途断开传播（真实 TokenHub SSE 首包后受控掐断，见 `docs/m1/test-plan.md` §36）均已演练 | 明确重试边界与 Failover |
@@ -62,7 +62,7 @@
 | P0（已披露接受） | 流式中途进程退出仍可能丢失未最终化事实 | `gateway/internal/modules/inference/service.go` 在流结束后一次性最终化；D-11 确认方案 1 零迁移，D-12 确认 M1 披露接受该风险、不实施 fail-stop | 上线说明必须持续披露；完整启动收敛/fail-stop 延后到 M2/M3，不得据此标记 M1 已通过验收 |
 | P1 | 流式请求缺少完整 attempt 分层 | `request_logs.request_id` 为主键；每次请求只生成一次 attempt | 无法记录多尝试和 Failover |
 | P0 | 生产环境凭据配置与 `/metrics` 未鉴权 | `gateway/internal/config/config.go`、`gateway/internal/httpapi/server.go`、`compose.yaml` | Compose 已绑定 `127.0.0.1:18090` 限制 `/metrics` 仅本机可达；生产仍须显式设置强 `ADMIN_TOKEN`、禁用演示种子，并在反向代理层限制 `/metrics` 暴露来源 |
-| P1 | 双 Provider 静态路由已运行验收；ADR-0004 方案 B 完整数据模型与第二个商业上游凭据仍缺 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go`、`gateway/cmd/gateway/multi_provider_runtime_test.go` | 不满足方案 B 完整模型；默认示例仍仅配置 TokenHub 商业凭据 |
+| P1 | 双 Provider 静态路由已运行验收（含同一真实上游双身份替身演练）；ADR-0004 方案 B 完整数据模型与第二个**独立商业**上游凭据仍缺 | `gateway/cmd/gateway/main.go`、`gateway/internal/modules/inference/service.go`、`gateway/cmd/gateway/multi_provider_runtime_test.go`、`docs/m1/test-plan.md` §38 | 不满足方案 B 完整模型；默认示例仍仅配置 TokenHub 商业凭据；替换 `PROVIDER_B_*` 即可闭合真实双上游验收，无需改代码 |
 | P1 | 限流已完成真实 Redis、多实例共享与故障注入/fail-open 恢复验收；仍缺 Redis 主备切换或集群故障演练 | `gateway/internal/modules/ratelimit/`、`gateway/internal/httpapi/ratelimit_fault_injection_test.go` | 单机 Redis 故障恢复语义已验证；高可用切换场景仍需运行验证 |
 | P1 | 超时预算为可配置运行默认而非产品定案 | `gateway/internal/config/config.go`、`gateway/internal/modules/provider/tokenhub.go` | 生产需结合上游 SLA 复核；与未来 Failover 总预算不变量对齐 |
 | P1 | request/attempt 分层不成立 | `request_logs.request_id` 为主键；attempt 每次请求只生成一次 | 无法记录多尝试和 Failover |

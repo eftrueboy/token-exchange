@@ -460,7 +460,7 @@
   - 断言：HTTP 200 + `text/event-stream` 已发出、客户端收到真实 `data:` 且无伪造 `data: [DONE]`、`request_logs` 为 `error/200/upstream_disconnect|upstream_read_error`、`usage_events` 有且仅有一条 `actual|unknown|invalid` 事实、`gateway_provider_requests_total{result=failure}` +1 且 `success` +0、单次中断低于降级阈值故 `healthy=1`/`degraded=0`/`unavailable=0`；输出经 `redactRuntimeSecrets` 脱敏。
 - 本地真实 PostgreSQL 17 + 真实 TokenHub 定向 `-count=5` 全部 PASS，稳定观测 `cut_count=1 status=error http_status=200 error_code=upstream_disconnect usage_source=unknown usage_count=1`（0.76s～1.15s/次）。全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 均通过（退出码 0）。
 - 独立只读审核发现并闭环：`cutCount.Add(1)` 与 `conn.Close()` 的时序竞态、代理 client 超时大于测试预算与无界 `<-done`、`usage_source` 未覆盖 `invalid`、`Content-Type` 未断言。
-- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；生产环境真实上游断连演练；第二个商业上游凭据 `PROVIDER_B_*`。
+- 未执行：本机 `-race`（Windows 无 gcc，以 CI `race` job 为准）；生产环境真实上游断连演练；第二个**独立商业**上游凭据 `PROVIDER_B_*`（2026-12-25 已用同一真实 TokenHub 作 `PROVIDER_B_*` 临时替身完成双 Provider 身份演练，见 §38）。
 
 ## 37. 端到端浏览器回归纳入 CI（2026-12-24）
 
@@ -470,3 +470,11 @@
 - 本地同构环境（桩 Provider + 网关 `18091` + Vite `5173`）验证：`1 passed (3.3s)`；首轮暴露 Ant Design 隐藏测量行 `tr.ant-table-measure-row` 导致表格断言失败，已改为 `tr:not(.ant-table-measure-row)` 后通过。前端 `lint`（0 errors / 5 既有 warnings）与 `build` 通过。
 - GitHub Actions `51601360110`（提交 `42090c9`）：`backend`、`race`、`e2e` 三 job 均 `completed/success`，Linux/真实 PostgreSQL 17 + Redis 7 下 Playwright Chromium 端到端回归通过。
 - 未执行：前端组件级自动化单测、生产环境端到端回归。
+
+## 38. 双 Provider 代码路径闭环（同一真实上游临时替身，2026-12-25）
+
+- 代码与框架已就绪，无需新增生产代码：`PROVIDERS_JSON` 注册多个 OpenAI Compatible Provider，`model_aliases.provider` 静态选择，`request_logs.provider` 与 `gateway_provider_requests_total` 独立记录各 Provider 事实与指标。
+- 由于第二个**独立商业**上游凭据尚未到位，按负责人决定临时将 `PROVIDER_B_BASE_URL`/`PROVIDER_B_API_KEY` 设为与 `PROVIDER_A_*` 相同的真实 TokenHub（`hy4`），以两个不同 Provider 身份 `tokenhub-real` 与 `secondary-real` 实跑 `TestMultiProviderRuntimeRealUpstream`（`PROVIDER_REAL_UPSTREAM=1`、真实 PostgreSQL 事实落库、响应脱敏断言）：
+  - `tokenhub-real` 与 `secondary-real` 各完成一次真实上游调用（HTTP 200，2175ms / 898ms），各自 `request_logs` + `usage_events` 事实与 `gateway_provider_requests_total{result=success}` 均独立落库，响应未泄露凭据。
+  - 定向用例 PASS（5.18s）；全量 `go test -count=1 ./...` 在同环境变量下通过（退出码 0）。
+- **口径边界**：本轮验证的是「双 Provider 配置 + 静态路由 + 独立事实/指标」代码路径闭环，**不等同于两个独立商业上游的真实互通验收**；`docs/m1/acceptance.md` §2 第 1 项保持「部分实现」，后续取得第二个独立商业上游凭据后，只需替换 `PROVIDER_B_*` 并重跑同一用例即可闭合，无需改代码。
