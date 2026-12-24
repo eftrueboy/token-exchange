@@ -478,3 +478,12 @@
   - `tokenhub-real` 与 `secondary-real` 各完成一次真实上游调用（HTTP 200，2175ms / 898ms），各自 `request_logs` + `usage_events` 事实与 `gateway_provider_requests_total{result=success}` 均独立落库，响应未泄露凭据。
   - 定向用例 PASS（5.18s）；全量 `go test -count=1 ./...` 在同环境变量下通过（退出码 0）。
 - **口径边界**：本轮验证的是「双 Provider 配置 + 静态路由 + 独立事实/指标」代码路径闭环，**不等同于两个独立商业上游的真实互通验收**；`docs/m1/acceptance.md` §2 第 1 项保持「部分实现」，后续取得第二个独立商业上游凭据后，只需替换 `PROVIDER_B_*` 并重跑同一用例即可闭合，无需改代码。
+
+## 39. 真实 SSE 首块/[DONE] 与浏览器取消交互闭环（2026-12-25）
+
+- `gateway/cmd/gateway/real_upstream_fault_integration_test.go` 新增 `TestRealUpstreamSSEFirstChunkAndDoneIntegration`（`PROVIDER_REAL_UPSTREAM=1` + `PROVIDER_A_*` 门控，CI 未设门控时跳过）：
+  - Provider 级与完整 HTTP 链双层断言真实 TokenHub SSE：首条 `data:` 为合法 `chat.completion.chunk` JSON（真实上游首块为 `role: assistant` 初始化 chunk）、流内至少有一个 `content`/`reasoning_content` delta、`data: [DONE]` 出现且仅出现一次并位于末尾、响应脱敏；完整 HTTP 链另断言 `200` + `text/event-stream`、`request_logs=success/200/''`、唯一一条 `usage_events` 事实、`gateway_provider_requests_total{result=success}` +1。
+  - 本地真实 PostgreSQL 17 + 真实 TokenHub 定向 `-count=3` 全部 PASS，稳定观测 `data_lines=8～9`、`status=success`、`usage_source=actual`；全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l` 均通过（退出码 0）。
+- `web/e2e/stub-provider.mjs` 支持 `SLOW_SSE` 延迟流模式（先发一个真实内容 chunk，随后以 keepalive 保持连接直至客户端取消）；`web/e2e/console.spec.ts` 新增第二条 Playwright 用例：Playground 首块到达后点击「停止」→ 页面显示 `aborted` 与「用户已取消请求」→ `/admin/requests` 核实 `error_code=client_cancelled`、`status=error`、`http_status=200`。
+  - 本地同构环境 `2 passed (4.2s)`；首轮暴露 `getByText('aborted')` 严格模式同时命中说明文案，改为 `exact: true` 后通过。前端 `lint` / `build` 通过。
+- 未执行：多尝试/Failover 场景下的取消传播（R2 延后）、生产环境端到端验收。

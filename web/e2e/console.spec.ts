@@ -63,3 +63,31 @@ test('admin console login, playground non-stream/SSE, facts views and logout', a
     await page.getByRole('button', { name: '退出' }).click()
     await expect(page).toHaveURL(/\/login$/)
 })
+
+test('playground stop cancels an in-flight SSE request and records client_cancelled', async ({ page }) => {
+    await page.goto('/login')
+    await page.getByPlaceholder('请输入管理员令牌（ADMIN_TOKEN）').fill(adminToken)
+    await page.getByRole('button', { name: '进入控制台' }).click()
+    await expect(page).toHaveURL(/\/dashboard$/)
+
+    await page.getByRole('menuitem', { name: 'Playground' }).click()
+    await expect(page).toHaveURL(/\/playground$/)
+    await page.getByPlaceholder('请输入自己的 API Key').fill('sk-demo-123456')
+    await page.locator('.ant-input-number-input').fill('1')
+    await expect(page.getByRole('switch')).toHaveAttribute('aria-checked', 'true')
+
+    await page.getByPlaceholder('输入要发送给模型的消息').fill('SLOW_SSE cancel probe')
+    await page.getByRole('button', { name: '发送' }).last().click()
+    await expect(page.getByText('流式接收中…')).toBeVisible()
+    await page.getByRole('button', { name: '停止' }).click()
+    await expect(page.getByText('aborted', { exact: true })).toBeVisible()
+    await expect(page.getByText('用户已取消请求')).toBeVisible()
+
+    const res = await page.request.get('/admin/requests?limit=5')
+    expect(res.ok()).toBeTruthy()
+    const rows = (await res.json()).data || []
+    const cancelled = rows.find((r) => r.model_alias === 'chat-default' && r.error_code === 'client_cancelled')
+    expect(cancelled, 'expected a client_cancelled request fact').toBeTruthy()
+    expect(cancelled.status).toBe('error')
+    expect(cancelled.http_status).toBe(200)
+})

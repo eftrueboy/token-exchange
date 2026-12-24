@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -451,4 +452,168 @@ func TestRealUpstreamMidStreamDisconnectIntegration(t *testing.T) {
 	}
 	t.Logf("real upstream mid-stream cut: cut_count=%d status=%s http_status=%d error_code=%s usage_source=%s usage_count=%d",
 		cutCount.Load(), status, httpStatus, errorCode, usageSource, usageCount)
+}
+
+// sseDataLines extracts non-empty "data:" payloads in order from an SSE body.
+func sseDataLines(raw string) []string {
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		if payload != "" {
+			lines = append(lines, payload)
+		}
+	}
+	return lines
+}
+
+func assertRealSSEFirstChunkAndDone(t *testing.T, redact func(string) string, body string) {
+	t.Helper()
+	lines := sseDataLines(body)
+	if len(lines) < 2 {
+		t.Fatalf("sse data lines = %d, want at least one chunk plus [DONE]; body=%q", len(lines), redact(body))
+	}
+	type chunk struct {
+		Object  string `json:"object"`
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	var first chunk
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("first SSE data line is not valid JSON: %s; body=%q", redact(err.Error()), redact(body))
+	}
+	if first.Object != "chat.completion.chunk" {
+		t.Fatalf("first SSE chunk object = %q, want chat.completion.chunk; body=%q", first.Object, redact(body))
+	}
+	hasDelta := false
+	doneCount := 0
+	for i, line := range lines {
+		if line == "[DONE]" {
+			doneCount++
+			if i != len(lines)-1 {
+				t.Fatalf("SSE [DONE] appeared before the end at index %d/%d; body=%q", i, len(lines), redact(body))
+			}
+			continue
+		}
+		var parsed chunk
+		if err := json.Unmarshal([]byte(line), &parsed); err != nil {
+			t.Fatalf("SSE data line %d is not valid JSON: %s", i, redact(err.Error()))
+		}
+		for _, choice := range parsed.Choices {
+			if choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" {
+				hasDelta = true
+			}
+		}
+	}
+	if !hasDelta {
+		t.Fatalf("SSE stream had no content/reasoning delta; body=%q", redact(body))
+	}
+	if doneCount != 1 {
+		t.Fatalf("SSE [DONE] count = %d, want 1; body=%q", doneCount, redact(body))
+	}
+}
+
+func TestRealUpstreamSSEFirstChunkAndDoneIntegration(t *testing.T) {
+	baseURL, apiKey, model := realUpstreamEnv(t)
+	pool, dsn := newMultiProviderTestSchema(t)
+	ctx := context.Background()
+	rawKey := seedRuntimeAPIKey(t, pool)
+
+	const sensitiveMarker = "SECRET_REAL_SSE_PROMPT"
+	redact := func(text string) string {
+		return redactRuntimeSecrets(text, baseURL, apiKey, sensitiveMarker)
+	}
+
+	// Provider-level check against the real upstream SSE stream.
+	probe, err := provider.NewOpenAICompatible("tokenhub-sse-probe", baseURL, apiKey)
+	if err != nil {
+		t.Fatal(redact(err.Error()))
+	}
+	callCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	probeBody := fmt.Sprintf(`{"model":%q,"stream":true,"max_tokens":8,"messages":[{"role":"user","content":%q}]}`,
+		model, sensitiveMarker)
+	stream, err := probe.ChatCompletionsStream(callCtx, contractprovider.ChatRequest{
+		UpstreamModel: model,
+		Body:          []byte(probeBody),
+	})
+	if err != nil {
+		t.Fatal(redact(err.Error()))
+	}
+	raw, err := io.ReadAll(stream)
+	_ = stream.Close()
+	if err != nil {
+		t.Fatal(redact(err.Error()))
+	}
+	for _, secret := range []string{baseURL, apiKey, sensitiveMarker} {
+		if secret != "" && strings.Contains(string(raw), secret) {
+			t.Fatalf("real SSE stream leaked sensitive data: %s", redact(string(raw)))
+		}
+	}
+	assertRealSSEFirstChunkAndDone(t, redact, string(raw))
+
+	// Full HTTP chain: upstream SSE first chunk, [DONE] marker and final facts.
+	providerName := "tokenhub-real-sse"
+	alias := "real-sse"
+	t.Setenv("PROVIDERS_JSON", fmt.Sprintf(`[{"name":%q,"baseURL":%q,"apiKey":%q}]`, providerName, baseURL, apiKey))
+	t.Setenv("PROVIDER_NON_STREAM_TIMEOUT", "30s")
+	t.Setenv("PROVIDER_STREAM_IDLE_TIMEOUT", "30s")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(redact(err.Error()))
+	}
+	handler := newMultiProviderRuntimeHandler(t, ctx, dsn, cfg)
+	if _, err := pool.Exec(ctx, `INSERT INTO model_aliases(alias, provider, upstream_model) VALUES ($1,$2,$3)`,
+		alias, providerName, model); err != nil {
+		t.Fatal(err)
+	}
+	beforeSuccess := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "success"))
+	beforeFailure := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "failure"))
+
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"max_tokens":8,"messages":[{"role":"user","content":%q}]}`,
+		alias, sensitiveMarker)
+	recorder := doMultiProviderChatRequest(t, handler, rawKey, body)
+	responseBody := recorder.Body.String()
+	for _, secret := range []string{baseURL, apiKey, sensitiveMarker} {
+		if secret != "" && strings.Contains(responseBody, secret) {
+			t.Fatalf("gateway SSE response leaked sensitive data: %s", redact(responseBody))
+		}
+	}
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status/content-type = (%d,%q), want (200,text/event-stream); body=%q",
+			recorder.Code, recorder.Header().Get("Content-Type"), redact(responseBody))
+	}
+	assertRealSSEFirstChunkAndDone(t, redact, responseBody)
+
+	var status, errorCode, usageSource string
+	var httpStatus, usageCount int
+	if err := pool.QueryRow(ctx, `SELECT status, COALESCE(http_status, 0), COALESCE(error_code, '') FROM request_logs WHERE model_alias=$1`,
+		alias).Scan(&status, &httpStatus, &errorCode); err != nil {
+		t.Fatalf("read request_logs(%s): %v", alias, err)
+	}
+	if status != "success" || httpStatus != http.StatusOK || errorCode != "" {
+		t.Fatalf("request_logs(%s) = (%s,%d,%q), want (success,200,'')", alias, status, httpStatus, errorCode)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(usage_source) FROM usage_events WHERE request_id IN
+		(SELECT request_id FROM request_logs WHERE model_alias=$1)`, alias).Scan(&usageCount, &usageSource); err != nil {
+		t.Fatalf("read usage_events(%s): %v", alias, err)
+	}
+	if usageCount != 1 || (usageSource != "actual" && usageSource != "unknown" && usageSource != "invalid") {
+		t.Fatalf("usage_events(%s) = (count=%d, usage_source=%q), want (1, actual|unknown|invalid)", alias, usageCount, usageSource)
+	}
+	if got := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "success")) - beforeSuccess; got != 1 {
+		t.Fatalf("provider success metric delta = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(observability.ProviderRequestsTotal.WithLabelValues(providerName, "failure")) - beforeFailure; got != 0 {
+		t.Fatalf("provider failure metric delta = %v, want 0", got)
+	}
+	t.Logf("real upstream SSE: data_lines=%d first_chunk=json_delta last=data:[DONE] status=%s usage_source=%s",
+		len(sseDataLines(responseBody)), status, usageSource)
 }

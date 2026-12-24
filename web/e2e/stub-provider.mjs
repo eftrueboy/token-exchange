@@ -31,6 +31,23 @@ const server = http.createServer((req, res) => {
                 'Cache-Control': 'no-cache',
                 Connection: 'keep-alive',
             })
+            const promptText = (payload.messages || []).map((m) => m.content || '').join(' ')
+            if (promptText.includes('SLOW_SSE')) {
+                // Emit one real content chunk, then hold the stream open until
+                // the client cancels; keepalive prevents idle timeout.
+                res.write(
+                    `data: ${JSON.stringify({
+                        id: 'chatcmpl-e2e-slow',
+                        object: 'chat.completion.chunk',
+                        choices: [{ index: 0, delta: { content: 'LLM Gateway ' } }],
+                    })}\n\n`,
+                )
+                const timer = setInterval(() => {
+                    if (!res.writableEnded) res.write(': keepalive\n\n')
+                }, 200)
+                res.on('close', () => clearInterval(timer))
+                return
+            }
             res.write(
                 `data: ${JSON.stringify({
                     id: 'chatcmpl-e2e',
