@@ -1,18 +1,23 @@
 # M1 状态机：现状与建议
 
-**状态：** 当前实现已记录；建议状态尚未确认
-**运行验证：** 未执行
+**状态：** 当前实现已按 2026-12-24 代码事实更新；§5 为后续阶段的目标状态模型（D-01/D-06 方向已确认，M1 物理存储按 D-11 零迁移执行）
+**运行验证：** 真实 PostgreSQL 17、HTTP 级流式事实回归与端到端浏览器验收已执行，见 `docs/m1/test-plan.md` §32、§35
 
 ## 1. 当前请求状态
 
-`request_logs.status` 当前只有两个写入值：
+`request_logs.status` 写入 `success` / `error` 两个值；细分类别由 `error_code` 承载（D-11）：
 
-| 状态 | 当前含义 | 问题 |
+| `status` | `error_code` | 含义 |
 |---|---|---|
-| `success` | 非流式上游调用成功，或流式读取循环退出 | 流式正常结束、上游断开、客户端取消和写客户端失败无法区分 |
-| `error` | 非流式上游调用失败 | 流式首包失败不写日志；鉴权、别名和请求校验失败不写日志 |
+| `success` | `''` | 非流式或流式正常完成 |
+| `error` | `upstream_error` | 非流式上游失败 |
+| `error` | `upstream_transport_error` | 流式首包前上游建连/传输失败 |
+| `error` | `client_cancelled` | 首包前或首包后客户端取消（计入 `success_rate` 分母但不计成功） |
+| `error` | `downstream_write_error` | 写客户端失败 |
+| `error` | `upstream_disconnect` | 上游流中途非预期结束 |
+| `error` | `upstream_timeout` / `upstream_read_error` | 流式读取超时或读取失败 |
 
-数据库没有状态 CHECK，代码也没有统一状态迁移函数。
+数据库没有状态 CHECK，代码也没有统一状态迁移函数；终态由 `contractfacts.Service` 的 `FinalizeNonStream` / `FinalizeStream` 幂等落库，冲突返回 `ErrFactConflict`。鉴权、限流与模型别名校验失败不写请求日志。
 
 ## 2. 当前尝试模型
 
@@ -25,29 +30,25 @@
 - 重试或 Failover 前后关系。
 - 哪个 attempt 输出了内容。
 
-这与 M1 Scope 的 request/attempt 分层要求不一致，属于 D-01。
+这与 M1 Scope 的 request/attempt 分层要求不一致，属于 D-01，延后到 M2/M3。
 
 ## 3. 当前流式路径
 
 ```text
 接收请求
   -> 校验鉴权、JSON、模型别名
-  -> 请求上游流
-  -> 上游首包失败：返回 502，仅更新指标，不写请求日志
-  -> 上游首包成功：立即向客户端发送 200 和 SSE 头
-  -> 逐行读取、转发、尝试截获 Usage
-  -> 读取循环退出
-  -> 固定写入 request_logs.status = success
-  -> 写入 usage_events.status = success
+  -> 请求上游流（r.Context() 取消传播到上游）
+  -> 首包前上游失败/取消：FinalizeStream 落 error + error_code + unknown，
+     非取消返回 502（最终化失败返回 500），取消不写响应
+  -> 发送 200 + SSE 头（此后不改状态码、不切 Provider、不伪造 [DONE]）
+  -> 逐行转发并截获 Usage，保存 readErr / writeErr / ctxErr
+  -> 单一入口按 ctx 取消 > 写失败 > 正常 EOF/[DONE] > 读错误 裁决
+  -> 10s 脱离客户端取消的有界上下文内一次性 FinalizeStream：
+     同事务写 request_logs 与一条 usage_events，固定锁顺序 request_logs -> usage_events
+  -> 首包后最终化失败仅记录日志与指标，不重试、不 fail-stop（D-12）
 ```
 
-循环退出没有区分：
-
-- 正常 EOF。
-- 上游连接中断。
-- 客户端取消。
-- 写客户端失败。
-- SSE 读取错误。
+已知残差：SSE 仍按单行 `data:` 解析（多行 `data:`、末尾无换行、非 JSON `data:` 边界未扩展）；流式中途进程退出丢未最终化事实由 D-12 决定 M1 披露接受。
 
 ## 4. 当前 Usage 状态
 
@@ -55,21 +56,15 @@
 
 | 字段 | 当前值 |
 |---|---|
-| `usage_source` | `actual` 或 `unknown` |
-| `status` | 固定 `success` |
-| `usage_details` | 原始 Usage JSON 或 `{}` |
+| `usage_source` | `actual` / `unknown` / `invalid`（`NormalizeUsage` 分类，Token 仅接受非负 `int64`，不补零） |
+| `status` | 固定 `success`，仅表示事实行写入成功，不表示请求成功 |
+| `usage_details` | 规范化 Usage JSON；非法 JSON 原文保存在 `raw_payload` |
 
-问题：
+`004_usage_idempotency.sql` 建立 `(request_id, attempt_id, event_type)` 唯一索引，保证每请求每 attempt 至多一条 `llm_call` 事实；取消但已确认的合法 Usage 仍保留 `actual`（D-06）。当前没有 `estimated` 状态，也没有标准化输入/输出/缓存/推理 Token 列。
 
-- 请求取消后，已收到的 Usage 仍可能被保存，但请求被记为成功。
-- `unknown` 只表示没有收到 Usage，不表示请求失败。
-- 请求成功与用量确定被混在一个状态字段中。
-- 没有 `estimated` 状态。
-- 没有标准化输入、输出、缓存和推理 Token 字段。
+## 5. 后续阶段目标状态模型
 
-## 5. 建议状态模型
-
-以下为设计建议，须在 D-01、D-06 确认后实施。
+以下为设计建议，非 M1 物理存储；M1 按 D-11 采用零迁移方案 1 等价表达，独立 `cancelled` 终态与 `usage_status`/`ttft_ms` 列延后到 M2/M3。
 
 ### 5.1 请求状态
 

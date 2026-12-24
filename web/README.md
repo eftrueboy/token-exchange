@@ -1,32 +1,22 @@
-# React + TypeScript + Vite
+# Token Exchange Console（前端管理后台与 Playground）
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React + TypeScript + Vite 管理控制台，提供 Dashboard、Playground、Requests、Usage 与 Models & Providers 只读视图。
 
-Currently, two official plugins are available:
+## 开发启动
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. 在仓库根目录启动网关（默认 `127.0.0.1:18090`，需 PostgreSQL 17 + Redis 7 与已应用的 001～004 迁移）。
+2. 在 `web/` 运行 `npm ci && npm run dev`，访问 `http://127.0.0.1:5173`。
+3. 使用 `ADMIN_TOKEN` 登录；Playground 需自行输入可用 API Key（开发环境种子为 `sk-demo-123456`，生产禁止使用）。
 
-## React Compiler
+`vite.config.ts` 将 `/admin`、`/v1`、`/metrics`、`/healthz` 代理到 `127.0.0.1:18090`，并保持 `changeOrigin: false`，使浏览器请求的 `Host` 与 `Origin` 一致，满足管理端 `/admin/login`、`/admin/logout` 的 CSRF Origin 校验（否则会返回 403）。对外部署时必须由反向代理执行同等 Host/Origin 一致性策略，并限制 `/metrics` 访问来源。
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## 检查与验收
 
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```sh
+npm --prefix web run lint
+npm --prefix web run build
+sh scripts/demo.sh                     # 冒烟演示（非流式 + SSE + Admin 总览）
+RUN_PERF=1 PERF_REQUESTS=12 PERF_CONCURRENCY=4 sh scripts/demo.sh
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+端到端浏览器验收证据见 `docs/m1/test-plan.md` §35。

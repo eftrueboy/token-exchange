@@ -1,17 +1,17 @@
 # M1 测试计划与证据记录
 
 **状态：** 计划与已执行证据记录
-**本轮执行情况：** Go 单元测试、静态检查和构建通过；Admin API 与事实链路的真实 PostgreSQL 集成测试已在本地执行通过。生产迁移演练、竞态检测、前端和浏览器测试仍未执行
+**本轮执行情况：** Go 单元/契约/HTTP、真实 PostgreSQL/Redis 集成、迁移执行器与 004 预检演练、竞态检测、真实上游故障演练、前端 lint/build、端到端浏览器验收与演示脚本/性能采样均已执行；生产库迁移与备份恢复演练仍未执行
 
 ## 1. 当前测试现状
 
 - 已有 `gateway/internal/httpapi/`、`gateway/internal/modules/` 与 `gateway/internal/contracts/` 下的单元、契约和 HTTP 测试；auth/routing/facts/adminapi 已有真实 PostgreSQL 集成测试。
-- 未发现前端 test/spec 文件。
-- `web/package.json` 没有 `test` 或 `test:e2e` 脚本。
-- 仓库未发现 CI 配置。
-- Compose 已包含迁移服务和版本记录，但没有自动化迁移验证。
+- GitHub Actions `.github/workflows/ci.yml` 包含 `backend`（`CGO_ENABLED=0`）与 `race`（`CGO_ENABLED=1`，`go test -race -count=1 ./...`）两个 job。
+- Compose 已包含迁移服务、版本与校验和记录，并有真实迁移执行器的失败回滚/校验和冲突/004 预检演练。
+- 前端无自动化单测或 Playwright 测试脚本；已通过 `npm run lint` / `npm run build` 与真实浏览器端到端验收（§35）。
+- 生产数据库预检、备份恢复演练与维护窗口执行仍未执行（§34）。
 
-当前已有基线单元测试和用户 WSL 迁移反馈，但关键业务路径仍缺自动化证据，不能把静态审查或局部测试记录为 M1 验收通过。
+当前关键业务路径已有较完整自动化与运行证据，但生产迁移、性能基线与端到端浏览器回归尚未纳入 CI，且 D-12 已确认 M1 接受进程退出残余风险，不能据此把 M1 标记为已通过验收。
 
 ## 2. 测试分层
 
@@ -436,3 +436,19 @@
 - 定向 `-count=3`、全量 `go test -count=1 ./...`、`vet`、`build`、`gofmt -l`、`git diff --check` 全部通过（退出码 0）；独立只读审核两轮，闭环锁等待确定性、`run.sh` 连接参数覆盖、search_path 回退 public、索引缺失断言与耗时口径问题。
 - GitHub Actions `51439414788`（提交 `3876197`）：`backend` 与 `race` 均 `completed/success`，Linux/原生 psql/真实 PostgreSQL 17 下 004 预检与锁等待用例通过竞态检测。
 - 未执行：生产库预检、备份恢复演练、生产 004 应用与新二进制上线；本环境无生产库访问与维护窗口批准（本地亦无 `pg_dump`/`psql`）。
+
+## 35. 端到端浏览器验收、演示脚本与性能采样（2026-12-24）
+
+- 环境：本地网关 `127.0.0.1:18091`（`.env` 配置、本地 PostgreSQL 17 / Redis 7、真实 TokenHub `hy4`）、Vite dev `127.0.0.1:5173`、`agent-browser` Chrome 159；不干扰 WSL 环境中已占用 `18090` 的网关。
+- **本地开发库 004 前置**：首次 Playground 请求出现 `fact persistence failed`，网关日志为 `insert usage fact: ERROR: there is no unique or exclusion constraint matching the ON CONFLICT specification (SQLSTATE 42P10)`，从运行层面再次证实 §5.2「先 004 后部署新二进制」的顺序约束。对本地开发库只读预检 `duplicate_groups=0`、无 004 索引/版本记录（7 行历史用量）后，使用**未修改的 `migrations/run.sh`** 应用 004（`Skip 001/002/003`、`Apply 004_usage_idempotency`、`Migrations completed`，退出码 0）；生产库未触碰。
+- **真实缺陷发现与修复**：浏览器登录首次返回 `403 forbidden`。原因：Vite 开发代理 `changeOrigin: true` 把 `Host` 改写为网关地址，与浏览器 `Origin: http://127.0.0.1:5173` 不一致，被 `adminOriginAllowed`（`Origin.Host == r.Host`）拒绝。修复 `web/vite.config.ts` 全部代理项为 `changeOrigin: false`，并同步 `web/README.md`；复测代理登录返回 200 且下发 `tx_admin_session` Cookie。
+- **端到端浏览器流程（agent-browser，全部通过）**：
+  - 登录页输入 `ADMIN_TOKEN` → Cookie 会话建立 → Dashboard 总览显示真实 PostgreSQL 事实（总请求 8、成功率 100%、P95 9944 ms、模型 1 / Provider 1、Token 总计 287）。
+  - Playground 非流式请求：`success`、`874 ms`、`usage: actual`、`prompt 28 / completion 1`、`reasoning 1`。
+  - Playground SSE 请求：`success`、`2728 ms`、`usage: actual`、`prompt 31 / completion 1`、`reasoning 1`（`id: 4366292a`）。
+  - Requests 页面可见本次两条 `success` 记录（2026/12/24 05:26:49、05:30:43）；Usage 页面可见对应 `actual` 用量事件；Models & Providers 页面可见 `chat-default → tokenhub / hy4`；Dashboard 截图目视检查无重叠或错位。
+  - 点击「退出」后注销会话并返回登录页。
+- **演示脚本与性能采样**：新增 `scripts/demo.sh`（`sh -n` 通过，退出码 0），顺序执行 `/healthz`、非流式、SSE、Admin 总览，可选 `RUN_PERF=1` 有界并发采样。本地真实 TokenHub 执行结果：非流式 HTTP 200；SSE HTTP 200、`data_chunks=5`、`done_marker=1`；Admin `/admin/overview` 返回 `total_requests=25, success_requests=25, success_rate=100, usage_source_dist={"actual":22,"unknown":3}`。性能采样 `PERF_REQUESTS=12 PERF_CONCURRENCY=4 MAX_TOKENS=1`：`12/12` 成功、`avg_ms=1335.8`、`p50_ms=961.0`、`p95_ms=2366.5`、`max_ms=2853.3`（单次本地采样，主要由真实上游网络延迟主导，非正式基准）。
+- 前端检查：`npm --prefix web run lint`（0 errors / 5 既有 warnings）、`npm --prefix web run build`（退出码 0）。
+- 文档基线刷新：`docs/m1/state-machines.md` §1-4 按当前代码实现更新（§5 标为后续阶段目标模型）、`docs/m1/acceptance.md` §1 基线快照、`docs/m1/test-plan.md` §1 测试现状、`web/README.md`。
+- 未执行：前端自动化单测/Playwright 回归、生产环境端到端验收、生产库 004 预检与维护窗口。
